@@ -8,7 +8,12 @@ use gpui::{Action, actions};
 use serde::Deserialize;
 
 use crate::{
-    db::ExplainMode, export::RowsAs, filter::Operator, import::Source, session::EditMode, sql::Mode,
+    db::{ExplainMode, ResultViewMode},
+    export::RowsAs,
+    filter::Operator,
+    import::Source,
+    session::EditMode,
+    sql::Mode,
 };
 
 /// A header click. The column is the one in the grid; which statement it
@@ -132,6 +137,13 @@ pub(crate) struct SetQueryLimit {
 #[action(namespace = dbdelve, no_json)]
 pub(crate) struct SetEditMode {
     pub(crate) mode: EditMode,
+}
+
+/// Switch how the active tab presents its result rows (Documents, JSON, Table).
+#[derive(Clone, PartialEq, Eq, Deserialize, Action)]
+#[action(namespace = dbdelve, no_json)]
+pub(crate) struct SetResultView {
+    pub(crate) mode: ResultViewMode,
 }
 
 /// Ask the server how it would run the statement under the cursor. The mode

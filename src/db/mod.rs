@@ -390,6 +390,15 @@ pub enum Fields {
     ConnectionString,
 }
 
+/// How a result set is presented in the results pane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Deserialize)]
+pub enum ResultViewMode {
+    #[default]
+    Table,
+    Document,
+    Json,
+}
+
 /// What a query buffer is written in: what the editor highlights it as, what
 /// completion reads it as, and whether a row can be copied as a statement that
 /// recreates it.
@@ -953,6 +962,24 @@ impl Engine {
         match self.syntax() {
             Syntax::Mongo => true,
             Syntax::Sql | Syntax::Redis => false,
+        }
+    }
+
+    /// Whether results from this engine are naturally structured documents
+    /// rather than flat tabular rows. Views ask this rather than matching on
+    /// an engine variant (hard rule 4).
+    pub fn prefers_document_view(self) -> bool {
+        match self.syntax() {
+            Syntax::Mongo => true,
+            Syntax::Sql | Syntax::Redis => false,
+        }
+    }
+
+    /// Which result presentation a newly opened tab starts in.
+    pub fn default_result_view(self) -> ResultViewMode {
+        match self.prefers_document_view() {
+            true => ResultViewMode::Document,
+            false => ResultViewMode::Table,
         }
     }
 

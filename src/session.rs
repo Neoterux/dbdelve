@@ -32,9 +32,10 @@ use crate::{
     Workspace, completion,
     db::{
         CancelToken, Catalog, Connection, ConnectionConfig, Databases, DbError, Engine,
-        ExplainMode, Include, Levels, QueryResult, Relation, RelationKind, Routine, Row, Shown,
-        Structure, Syntax, Target,
+        ExplainMode, Include, Levels, QueryResult, Relation, RelationKind, ResultViewMode, Routine,
+        Row, Shown, Structure, Syntax, Target,
     },
+    document_view::DocumentViewState,
     explain::{self, Plan, analysis::Analysis},
     explorer::{
         ExplorerLeaf, Member, ObjectKind, ObjectRef, Pin, Shortcut, ShortcutDatabase, Shortcuts,
@@ -3537,6 +3538,10 @@ pub(crate) struct QueryTab {
     /// tab must not resize another's. Not persisted -- a fresh tab always
     /// starts at the built-in default.
     pub(crate) row_panel_split: Entity<ResizableState>,
+    /// How this tab presents result rows (Documents, JSON, or Table).
+    pub(crate) result_view: ResultViewMode,
+    /// Per-tab interactive state for Document and JSON views.
+    pub(crate) doc_view: DocumentViewState,
     /// The database, and where the engine picks one the schema, this tab was
     /// opened for with New Query Here, or `None` for a tab that runs on the
     /// profile's own session. Kept for good: running the tab puts its
@@ -4235,6 +4240,8 @@ impl QueryTab {
             row_panel_editing: false,
             row_panel_filter: Default::default(),
             row_panel_split: cx.new(|_| ResizableState::default()),
+            result_view: engine.default_result_view(),
+            doc_view: DocumentViewState::default(),
             binding: None,
         }
     }
@@ -4639,6 +4646,10 @@ pub(crate) enum ObjectBody {
         /// The row-inspector split's state, per tab. See
         /// [`QueryTab::row_panel_split`].
         row_panel_split: Entity<ResizableState>,
+        /// How this relation tab presents result rows (Documents, JSON, Table).
+        result_view: ResultViewMode,
+        /// Per-tab interactive state for Document and JSON views.
+        doc_view: DocumentViewState,
         /// `COUNT(*)` under the current `filter`, run only when the user asks:
         /// on a large table it is a full scan holding the connection.
         count: RowCount,

@@ -2010,6 +2010,22 @@ impl ResultGrid {
         self.rows_id
     }
 
+    /// Bumped whenever [`Self::replace_row`] swaps a row in place without
+    /// changing `rows_id`.
+    pub fn replaced_id(&self) -> u64 {
+        self.replaced
+    }
+
+    /// Whether `row` is marked for deletion in a Draft view.
+    pub fn is_row_marked(&self, row: usize) -> bool {
+        self.is_marked(row)
+    }
+
+    /// Whether `row` holds any staged cell edits.
+    pub fn has_pending_edits_on_row(&self, row: usize) -> bool {
+        self.row_has_pending(row)
+    }
+
     pub fn sort_in_memory(&mut self, keys: Vec<(usize, bool)>) {
         let order = self.client_order(&keys);
         let mut moved_to = vec![0; order.len()];

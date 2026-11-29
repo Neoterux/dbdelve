@@ -9,6 +9,7 @@ mod connection_form;
 mod db;
 mod diagram;
 mod diagram_view;
+mod document_view;
 mod explain;
 mod explorer;
 mod export;

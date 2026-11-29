@@ -221,6 +221,8 @@ impl Workspace {
                     row_panel_editing: false,
                     row_panel_filter: Default::default(),
                     row_panel_split: cx.new(|_| ResizableState::default()),
+                    result_view: engine.default_result_view(),
+                    doc_view: crate::document_view::DocumentViewState::default(),
                     count: RowCount::Unasked,
                     sent_from: None,
                 }
