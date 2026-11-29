@@ -203,6 +203,17 @@ impl Workspace {
                     .into_iter()
                     .map(|bar| filter_row(engine, id, bar, completions.clone(), window, cx))
                     .collect();
+                let query_options = engine.supports_query_options().then(|| {
+                    crate::mongo_query_bar::MongoQueryBar::new(
+                        engine,
+                        id,
+                        row_limit,
+                        0,
+                        completions.clone(),
+                        window,
+                        cx,
+                    )
+                });
                 ObjectBody::Relation {
                     structure: StructureState::Loading,
                     results: result_grid::new_grid(window, cx),
@@ -223,6 +234,7 @@ impl Workspace {
                     row_panel_split: cx.new(|_| ResizableState::default()),
                     count: RowCount::Unasked,
                     sent_from: None,
+                    query_options,
                 }
             }
         };
@@ -400,6 +412,7 @@ impl Workspace {
             count,
             sent_from,
             filters,
+            query_options,
             ..
         } = &mut tab.body
         else {
@@ -440,7 +453,19 @@ impl Workspace {
             _ => Vec::new(),
         };
 
-        let sql = relation_sql(engine, &schema, &relation, filter, sort, *limit, *offset);
+        let options = query_options
+            .as_ref()
+            .map(crate::mongo_query_bar::MongoQueryBar::applied_options);
+        let sql = relation_sql_with_options(
+            engine,
+            &schema,
+            &relation,
+            filter,
+            sort,
+            options.as_ref(),
+            *limit,
+            *offset,
+        );
         // Checked before anything leaves the machine: a refused filter leaves
         // the rows on screen and the bars as they stand, so it can be corrected
         // rather than retyped.
@@ -453,9 +478,13 @@ impl Workspace {
             // load the structure and try again on every visit to the tab, for
             // a filter refused every time.
             *stale = false;
-            let refusal = match filter.is_empty() {
-                true => "dbdelve cannot read its own query for this table, so it will not run it.",
-                false => "dbdelve will not run a filter it cannot read as one query.",
+            let has_options = options.as_ref().is_some_and(|o| !o.is_empty());
+            let refusal = match (filter.is_empty(), has_options) {
+                (true, false) => {
+                    "dbdelve cannot read its own query for this table, so it will not run it."
+                }
+                (false, false) => "dbdelve will not run a filter it cannot read as one query.",
+                (_, true) => "dbdelve will not run query options it cannot read as one safe query.",
             };
             match refuse(query, refusal) {
                 Some(note) => self.note(note, cx),
@@ -694,6 +723,541 @@ impl Workspace {
                 cycle(sort, &expression);
                 // A new ordering makes the old window meaningless: page five of
                 // one sort is not page five of another.
+                *offset = 0;
+                true
+            },
+            cx,
+        );
+    }
+
+    /// Toggle the Compass-style query options drawer on the active relation tab.
+    /// Hands keyboard focus back when collapsing a drawer whose input held focus.
+    pub(crate) fn toggle_query_options(
+        &mut self,
+        _: &ToggleQueryOptions,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(id) = self.active_object_id() else {
+            return;
+        };
+        let mut restore_focus = false;
+        if let Some(ObjectBody::Relation {
+            query_options: Some(bar),
+            ..
+        }) = self.object_body_mut(id)
+        {
+            bar.expanded = !bar.expanded;
+            if !bar.expanded && bar.has_focus(window, cx) {
+                restore_focus = true;
+            }
+        }
+        if restore_focus {
+            self.refocus_front();
+        }
+        cx.notify();
+    }
+
+    /// Keep the active collection tab's Skip and Limit inputs in sync with
+    /// `offset` and `limit` whenever paging or status-bar limits move them.
+    pub(crate) fn sync_query_options_inputs(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(id) = self.active_object_id() else {
+            return;
+        };
+        let Some((limit, offset, skip_input, limit_input, skip_moved, limit_moved)) =
+            self.profile().and_then(|profile| {
+                let tab = profile.session.objects.iter().find(|tab| tab.id == id)?;
+                match &tab.body {
+                    ObjectBody::Relation {
+                        limit,
+                        offset,
+                        query_options: Some(bar),
+                        ..
+                    } => Some((
+                        *limit,
+                        *offset,
+                        bar.skip_input.clone(),
+                        bar.limit_input.clone(),
+                        bar.skip_shown != *offset,
+                        bar.limit_shown != *limit,
+                    )),
+                    _ => None,
+                }
+            })
+        else {
+            return;
+        };
+        if skip_moved || !skip_input.focus_handle(cx).is_focused(window) {
+            if let Some(ObjectBody::Relation {
+                query_options: Some(bar),
+                ..
+            }) = self.object_body_mut(id)
+            {
+                bar.skip_shown = offset;
+            }
+            let text = if offset > 0 {
+                offset.to_string()
+            } else {
+                String::new()
+            };
+            if skip_input.read(cx).value() != text {
+                skip_input.update(cx, |state, cx| state.set_value(text, window, cx));
+            }
+        }
+        if limit_moved || !limit_input.focus_handle(cx).is_focused(window) {
+            if let Some(ObjectBody::Relation {
+                query_options: Some(bar),
+                ..
+            }) = self.object_body_mut(id)
+            {
+                bar.limit_shown = limit;
+            }
+            let text = limit.map(|n| n.to_string()).unwrap_or_default();
+            if limit_input.read(cx).value() != text {
+                limit_input.update(cx, |state, cx| state.set_value(text, window, cx));
+            }
+        }
+    }
+
+    /// Validate and apply pending inputs from the Compass query options drawer
+    /// (plus any pending filter row edits) and re-run the collection preview.
+    pub(crate) fn submit_query_options(&mut self, id: u64, cx: &mut Context<Self>) {
+        let engine = self.engine();
+        let Some((
+            proj_raw,
+            hint_raw,
+            coll_raw,
+            ms_raw,
+            skip_raw,
+            limit_raw,
+            current_sort,
+            pending_bars,
+            columns,
+        )) = self.profile().and_then(|profile| {
+            let tab = profile.session.objects.iter().find(|tab| tab.id == id)?;
+            match &tab.body {
+                ObjectBody::Relation {
+                    query_options: Some(bar),
+                    sort,
+                    filters,
+                    structure,
+                    ..
+                } => {
+                    let pending_bars: Vec<FilterBar> = filters
+                        .iter()
+                        .map(|row| FilterBar {
+                            column: row.column.clone(),
+                            operator: row.operator,
+                            conjunction: row.conjunction,
+                            raw: row.raw,
+                            value: row.value.read(cx).value().to_string(),
+                        })
+                        .collect();
+                    let columns = match structure {
+                        StructureState::Loaded(s) => s.columns.clone(),
+                        _ => Vec::new(),
+                    };
+                    Some((
+                        bar.projection.read(cx).value().to_string(),
+                        bar.hint.read(cx).value().to_string(),
+                        bar.collation.read(cx).value().to_string(),
+                        bar.max_time_ms.read(cx).value().to_string(),
+                        bar.skip_input.read(cx).value().to_string(),
+                        bar.limit_input.read(cx).value().to_string(),
+                        sort.clone(),
+                        pending_bars,
+                        columns,
+                    ))
+                }
+                _ => None,
+            }
+        })
+        else {
+            return;
+        };
+
+        let (parsed, new_offset, new_limit) = match crate::mongo_query_bar::parse_options_inputs(
+            &proj_raw, &hint_raw, &coll_raw, &ms_raw, &skip_raw, &limit_raw,
+        ) {
+            Ok(valid) => valid,
+            Err(message) => return self.note(message, cx),
+        };
+        if let Some(sentence) = crate::filter::refusal(engine, &pending_bars) {
+            return self.note(sentence.to_string(), cx);
+        }
+        let derived = derived_filter(engine, &pending_bars, &columns);
+        if self.held_for_edits(
+            Tab::Object(id),
+            AfterEdits::Requery {
+                filter: derived.clone(),
+                sort: current_sort,
+                limit: new_limit,
+                offset: new_offset,
+            },
+            cx,
+        ) {
+            return;
+        }
+        if let Some(ObjectBody::Relation {
+            filters,
+            query_options: Some(bar),
+            ..
+        }) = self.object_body_mut(id)
+        {
+            for (row, bar_state) in filters.iter_mut().zip(pending_bars) {
+                row.applied = bar_state.value;
+            }
+            bar.projection_applied = parsed.projection;
+            bar.hint_applied = parsed.hint;
+            bar.collation_applied = parsed.collation;
+            bar.max_time_ms_applied = parsed.max_time_ms;
+            bar.skip_shown = new_offset;
+            bar.limit_shown = new_limit;
+        }
+        self.clear_notice();
+        self.requery_relation(
+            id,
+            move |filter, _, limit, offset| {
+                *filter = derived;
+                *limit = new_limit;
+                *offset = new_offset;
+                true
+            },
+            cx,
+        );
+    }
+
+    pub(crate) fn apply_query_options(
+        &mut self,
+        _: &ApplyQueryOptions,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(id) = self.active_object_id() {
+            self.submit_query_options(id, cx);
+        }
+    }
+
+    /// Clear all filters, sort, projection, hint, collation, maxTimeMS, and skip
+    /// on the active collection tab and re-run.
+    pub(crate) fn reset_query_options(
+        &mut self,
+        _: &ResetQueryOptions,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(id) = self.active_object_id() else {
+            return;
+        };
+        let current_limit = self.profile().and_then(|profile| {
+            let tab = profile.session.objects.iter().find(|tab| tab.id == id)?;
+            match &tab.body {
+                ObjectBody::Relation { limit, .. } => Some(*limit),
+                _ => None,
+            }
+        });
+        let Some(limit) = current_limit else {
+            return;
+        };
+        if self.held_for_edits(
+            Tab::Object(id),
+            AfterEdits::Requery {
+                filter: String::new(),
+                sort: Vec::new(),
+                limit,
+                offset: 0,
+            },
+            cx,
+        ) {
+            return;
+        }
+        if let Some(ObjectBody::Relation {
+            filters,
+            query_options: Some(bar),
+            ..
+        }) = self.object_body_mut(id)
+        {
+            filters.clear();
+            bar.reset(window, cx);
+        }
+        self.clear_notice();
+        self.requery_relation(
+            id,
+            |filter, sort, _, offset| {
+                filter.clear();
+                sort.clear();
+                *offset = 0;
+                true
+            },
+            cx,
+        );
+    }
+
+    /// The exact generated mongosh query shown in the active collection tab's
+    /// preview strip, together with its bound database (if any).
+    fn active_generated_query(&self, cx: &App) -> Option<(String, Option<String>)> {
+        let engine = self.engine();
+        let tab = self.profile()?.session.active_object()?;
+        let ObjectBody::Relation {
+            filter,
+            sort,
+            limit,
+            offset,
+            query_options,
+            ..
+        } = &tab.body
+        else {
+            return None;
+        };
+        let options = query_options.as_ref().map(|bar| bar.preview_options(cx));
+        let sql = relation_sql_with_options(
+            engine,
+            &tab.schema,
+            &tab.name,
+            filter,
+            sort,
+            options.as_ref(),
+            *limit,
+            *offset,
+        );
+        Some((sql, tab.database.clone()))
+    }
+
+    pub(crate) fn copy_generated_query(
+        &mut self,
+        _: &CopyGeneratedQuery,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((sql, _)) = self.active_generated_query(cx) else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(sql));
+        self.note("Copied generated query to clipboard.".into(), cx);
+    }
+
+    pub(crate) fn open_generated_query(
+        &mut self,
+        _: &OpenGeneratedQuery,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((sql, database)) = self.active_generated_query(cx) else {
+            return;
+        };
+        let target = self.target();
+        let binding = database
+            .as_deref()
+            .and_then(|db| Binding::for_target(target, Some(db), None));
+        self.open_query_holding(sql, binding, window, cx);
+    }
+
+    pub(crate) fn toggle_projection_field(
+        &mut self,
+        action: &ToggleProjectionField,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(id) = self.active_object_id() else {
+            return;
+        };
+        let next = match self.object_body_mut(id) {
+            Some(ObjectBody::Relation {
+                query_options: Some(bar),
+                ..
+            }) => crate::mongo_query_bar::toggle_projection_field(
+                &bar.projection_applied,
+                &action.field,
+            ),
+            _ => return,
+        };
+        self.apply_projection_change(id, next, window, cx);
+    }
+
+    pub(crate) fn toggle_projection_mode(
+        &mut self,
+        _: &ToggleProjectionMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(id) = self.active_object_id() else {
+            return;
+        };
+        let next = match self.object_body_mut(id) {
+            Some(ObjectBody::Relation {
+                query_options: Some(bar),
+                ..
+            }) => crate::mongo_query_bar::toggle_projection_mode(&bar.projection_applied),
+            _ => return,
+        };
+        self.apply_projection_change(id, next, window, cx);
+    }
+
+    pub(crate) fn clear_projection(
+        &mut self,
+        _: &ClearProjection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(id) = self.active_object_id() else {
+            return;
+        };
+        self.apply_projection_change(id, String::new(), window, cx);
+    }
+
+    fn apply_projection_change(
+        &mut self,
+        id: u64,
+        next: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.has_unapplied_edits(Tab::Object(id), cx) {
+            self.requery_relation(id, |_, _, _, _| true, cx);
+            return;
+        }
+        if let Some(ObjectBody::Relation {
+            query_options: Some(bar),
+            ..
+        }) = self.object_body_mut(id)
+        {
+            bar.projection_applied = next.clone();
+            bar.projection
+                .update(cx, |state, cx| state.set_value(next, window, cx));
+        }
+        self.clear_notice();
+        self.requery_relation(id, |_, _, _, _| true, cx);
+    }
+
+    pub(crate) fn set_query_hint(
+        &mut self,
+        action: &SetQueryHint,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(id) = self.active_object_id() else {
+            return;
+        };
+        if self.has_unapplied_edits(Tab::Object(id), cx) {
+            self.requery_relation(id, |_, _, _, _| true, cx);
+            return;
+        }
+        let next = action.hint.clone();
+        if let Some(ObjectBody::Relation {
+            query_options: Some(bar),
+            ..
+        }) = self.object_body_mut(id)
+        {
+            bar.hint_applied = next.clone();
+            bar.hint
+                .update(cx, |state, cx| state.set_value(next, window, cx));
+        }
+        self.clear_notice();
+        self.requery_relation(id, |_, _, _, _| true, cx);
+    }
+
+    pub(crate) fn set_query_collation(
+        &mut self,
+        action: &SetQueryCollation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(id) = self.active_object_id() else {
+            return;
+        };
+        if self.has_unapplied_edits(Tab::Object(id), cx) {
+            self.requery_relation(id, |_, _, _, _| true, cx);
+            return;
+        }
+        let next = action.collation.clone();
+        if let Some(ObjectBody::Relation {
+            query_options: Some(bar),
+            ..
+        }) = self.object_body_mut(id)
+        {
+            bar.collation_applied = next.clone();
+            bar.collation
+                .update(cx, |state, cx| state.set_value(next, window, cx));
+        }
+        self.clear_notice();
+        self.requery_relation(id, |_, _, _, _| true, cx);
+    }
+
+    pub(crate) fn add_sort_field(
+        &mut self,
+        action: &AddSortField,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(id) = self.active_object_id() else {
+            return;
+        };
+        let Some(expression) = crate::mql::browse::sort_field(&action.field) else {
+            return;
+        };
+        self.clear_notice();
+        self.requery_relation(
+            id,
+            move |_, sort, _, offset| {
+                if let Some(existing) = sort.iter_mut().find(|key| key.expression == expression) {
+                    existing.ascending = !existing.ascending;
+                } else {
+                    sort.push(SortKey::new(expression, true));
+                }
+                *offset = 0;
+                true
+            },
+            cx,
+        );
+    }
+
+    pub(crate) fn toggle_sort_field(
+        &mut self,
+        action: &ToggleSortField,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(id) = self.active_object_id() else {
+            return;
+        };
+        let index = action.index;
+        self.clear_notice();
+        self.requery_relation(
+            id,
+            move |_, sort, _, offset| {
+                let Some(key) = sort.get_mut(index) else {
+                    return false;
+                };
+                key.ascending = !key.ascending;
+                *offset = 0;
+                true
+            },
+            cx,
+        );
+    }
+
+    pub(crate) fn remove_sort_field(
+        &mut self,
+        action: &RemoveSortField,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(id) = self.active_object_id() else {
+            return;
+        };
+        let index = action.index;
+        self.clear_notice();
+        self.requery_relation(
+            id,
+            move |_, sort, _, offset| {
+                if index >= sort.len() {
+                    return false;
+                }
+                sort.remove(index);
                 *offset = 0;
                 true
             },

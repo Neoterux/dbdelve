@@ -49,13 +49,17 @@ pub(crate) enum Operator {
     NotInList,
     Between,
     Regex,
+    Exists,
+    NotExists,
+    BsonType,
+    ArraySize,
 }
 
 impl Operator {
     /// Every operator in the order the dropdown offers them, which is the order
     /// they were asked for: the common comparisons, then the absences, then the
     /// set and range shapes.
-    pub(crate) const ALL: [Self; 18] = [
+    pub(crate) const ALL: [Self; 22] = [
         Self::Equals,
         Self::NotEquals,
         Self::Contains,
@@ -74,6 +78,10 @@ impl Operator {
         Self::NotInList,
         Self::Between,
         Self::Regex,
+        Self::Exists,
+        Self::NotExists,
+        Self::BsonType,
+        Self::ArraySize,
     ];
 
     /// What the bar's own button shows: the SQL shape rather than the English,
@@ -101,6 +109,10 @@ impl Operator {
             Self::NotInList => "NOT IN (..)",
             Self::Between => "BETWEEN",
             Self::Regex => "~",
+            Self::Exists => "exists",
+            Self::NotExists => "not exists",
+            Self::BsonType => "type is",
+            Self::ArraySize => "array size",
         }
     }
 
@@ -126,6 +138,10 @@ impl Operator {
             Self::NotInList => "not in",
             Self::Between => "between",
             Self::Regex => "regex",
+            Self::Exists => "exists",
+            Self::NotExists => "not exists",
+            Self::BsonType => "type is",
+            Self::ArraySize => "array size",
         }
     }
 
@@ -168,7 +184,12 @@ impl Operator {
     pub(crate) fn takes_value(self) -> bool {
         !matches!(
             self,
-            Self::IsNull | Self::IsNotNull | Self::IsEmpty | Self::IsNotEmpty
+            Self::IsNull
+                | Self::IsNotNull
+                | Self::IsEmpty
+                | Self::IsNotEmpty
+                | Self::Exists
+                | Self::NotExists
         )
     }
 
@@ -177,17 +198,25 @@ impl Operator {
         match self {
             Self::Between => "min..max",
             Self::InList | Self::NotInList => "a, b, c",
+            Self::BsonType => "string, int, objectId…",
+            Self::ArraySize => "length",
             _ => "Value…",
         }
     }
 
-    /// Whether this engine can express the operator at all. Only the regex
-    /// match cannot, on a SQL engine with no spelling for it
-    /// ([`RegexMatch::None`]). MongoDB has `$regex`.
+    /// Whether this engine can express the operator at all. Regex needs a
+    /// server regex spelling on SQL engines; MongoDB-specific document
+    /// operators (`$exists`, `$type`, `$size`) apply only on MongoDB.
     pub(crate) fn on(self, engine: Engine) -> bool {
-        self != Self::Regex
-            || engine.syntax() != Syntax::Sql
-            || engine.spec().sql.regex != RegexMatch::None
+        match self {
+            Self::Exists | Self::NotExists | Self::BsonType | Self::ArraySize => {
+                engine.syntax() == Syntax::Mongo
+            }
+            Self::Regex => {
+                engine.syntax() != Syntax::Sql || engine.spec().sql.regex != RegexMatch::None
+            }
+            _ => true,
+        }
     }
 
     /// Whether the bar offers the operator on `column`, or on a bar with no
@@ -223,6 +252,10 @@ impl Operator {
             Self::NotInList => "not-in-list",
             Self::Between => "between",
             Self::Regex => "regex",
+            Self::Exists => "exists",
+            Self::NotExists => "not-exists",
+            Self::BsonType => "bson-type",
+            Self::ArraySize => "array-size",
         }
     }
 
@@ -629,6 +662,7 @@ pub(crate) fn sql_predicate(
             RegexMatch::Match => Some(format!("match(toString({name}), {})", literal(value))),
             RegexMatch::None => None,
         },
+        Operator::Exists | Operator::NotExists | Operator::BsonType | Operator::ArraySize => None,
     }
 }
 
@@ -866,6 +900,7 @@ pub(crate) fn stored_bars(stored: &store::StoredObject) -> Vec<FilterBar> {
 /// dbdelve's statement for a relation's tab, carrying the filter and the sort the
 /// controls asked for. Regenerated rather than edited, so the row limit and the
 /// quoting stay in one place.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn relation_sql(
     engine: Engine,
     schema: &str,
@@ -875,7 +910,29 @@ pub(crate) fn relation_sql(
     limit: Option<usize>,
     offset: usize,
 ) -> String {
-    let preview = preview_sql(engine, schema, relation, filter, limit, offset);
+    relation_sql_with_options(engine, schema, relation, filter, sort, None, limit, offset)
+}
+
+/// [`relation_sql`] extended with optional MongoDB Compass-style find options.
+/// On non-Mongo engines, or when `options` is `None` or empty, output is
+/// identical to [`relation_sql`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn relation_sql_with_options(
+    engine: Engine,
+    schema: &str,
+    relation: &str,
+    filter: &str,
+    sort: &[SortKey],
+    options: Option<&crate::mql::browse::FindOptions>,
+    limit: Option<usize>,
+    offset: usize,
+) -> String {
+    let preview = match (engine.syntax(), options) {
+        (Syntax::Mongo, Some(options)) if !options.is_empty() => {
+            crate::mql::browse::find_preview_with_options(relation, filter, options, limit, offset)
+        }
+        _ => preview_sql(engine, schema, relation, filter, limit, offset),
+    };
     sql::with_order_by(engine, &preview, sort).unwrap_or(preview)
 }
 
@@ -1393,6 +1450,7 @@ mod tests {
                 let value = match operator {
                     Operator::Between => "1..9",
                     Operator::InList | Operator::NotInList => "a, b",
+                    Operator::ArraySize => "3",
                     _ => "ok",
                 };
                 let filter = bar_predicate(engine, &bar(Some(column), operator, value), &[])
@@ -2308,5 +2366,96 @@ mod tests {
         }
         let equals = [bar(Some("c"), Operator::Equals, "50%")];
         assert_eq!(refusal(Engine::Generic, &equals), None);
+    }
+
+    #[test]
+    fn mongo_only_operators_are_strictly_gated_to_mongo_and_round_trip_slugs() {
+        let mongo_only = [
+            Operator::Exists,
+            Operator::NotExists,
+            Operator::BsonType,
+            Operator::ArraySize,
+        ];
+        for operator in mongo_only {
+            assert_eq!(Operator::from_slug(operator.slug()), operator);
+            for engine in Engine::ALL {
+                let expected = engine == Engine::MongoDb;
+                assert_eq!(operator.on(engine), expected, "{operator:?} on {engine:?}");
+                assert_eq!(
+                    operator.offered(engine, Some("state")),
+                    expected,
+                    "{operator:?} offered on {engine:?}"
+                );
+                if !expected {
+                    assert_eq!(
+                        predicate(engine, operator, "3"),
+                        None,
+                        "{operator:?} should produce no predicate on {engine:?}"
+                    );
+                }
+            }
+        }
+        assert!(!Operator::Exists.takes_value());
+        assert!(!Operator::NotExists.takes_value());
+        assert!(Operator::BsonType.takes_value());
+        assert!(Operator::ArraySize.takes_value());
+        assert_eq!(Operator::BsonType.placeholder(), "string, int, objectId…");
+        assert_eq!(Operator::ArraySize.placeholder(), "length");
+        assert_eq!(
+            predicate(Engine::MongoDb, Operator::Exists, "").as_deref(),
+            Some(r#"{"state": {"$exists": true}}"#)
+        );
+        assert_eq!(
+            predicate(Engine::MongoDb, Operator::NotExists, "").as_deref(),
+            Some(r#"{"state": {"$exists": false}}"#)
+        );
+        assert_eq!(
+            predicate(Engine::MongoDb, Operator::BsonType, "string").as_deref(),
+            Some(r#"{"state": {"$type": "string"}}"#)
+        );
+        assert_eq!(
+            predicate(Engine::MongoDb, Operator::ArraySize, "4").as_deref(),
+            Some(r#"{"state": {"$size": 4}}"#)
+        );
+    }
+
+    #[test]
+    fn relation_sql_with_options_applies_find_options_and_splices_sort_in_order() {
+        let options = crate::mql::browse::FindOptions {
+            projection: r#"{"name": 1}"#.into(),
+            hint: r#""name_1""#.into(),
+            collation: r#"{"locale": "en", "strength": 2}"#.into(),
+            max_time_ms: Some(1500),
+        };
+        let sort = [SortKey::new(r#""createdAt""#, false)];
+        let query = relation_sql_with_options(
+            Engine::MongoDb,
+            "dbdelve_dev",
+            "users",
+            r#"{"active": {"$eq": true}}"#,
+            &sort,
+            Some(&options),
+            Some(25),
+            50,
+        );
+        assert_eq!(
+            query,
+            r#"db.getCollection("users").find({"active": {"$eq": true}}, {"name": 1}).sort({"createdAt": -1}).hint("name_1").collation({"locale": "en", "strength": 2}).maxTimeMS(1500).skip(50).limit(25)"#
+        );
+        assert!(sql::is_generated_select(Engine::MongoDb, &query));
+        // On SQL engines, options are ignored and output matches relation_sql.
+        assert_eq!(
+            relation_sql_with_options(
+                Engine::Postgres,
+                "public",
+                "users",
+                "",
+                &[],
+                Some(&options),
+                Some(100),
+                0
+            ),
+            relation_sql(Engine::Postgres, "public", "users", "", &[], Some(100), 0)
+        );
     }
 }

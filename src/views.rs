@@ -1062,13 +1062,19 @@ fn render_object(
             .into_any_element();
     }
     let ObjectBody::Relation {
+        structure,
         results,
         query,
+        sort,
+        filter,
         filters,
         next_join,
+        limit,
+        offset,
         row_panel_folded,
         row_panel_editing,
         row_panel_split,
+        query_options,
         ..
     } = &tab.body
     else {
@@ -1077,15 +1083,40 @@ fn render_object(
 
     let takes_inserts = tab.takes_inserts(target);
     let controls = relation_controls(false, takes_inserts, cx).into_any_element();
+    let columns = results.read(cx).delegate().columns();
+    let options_button = query_options
+        .as_ref()
+        .map(|bar| crate::mongo_query_bar::render_options_button(bar, sort, t));
+    let options_drawer = query_options
+        .as_ref()
+        .filter(|bar| bar.expanded)
+        .map(|bar| {
+            crate::mongo_query_bar::render_drawer(
+                bar,
+                engine,
+                &tab.schema,
+                &tab.name,
+                filter,
+                sort,
+                *limit,
+                *offset,
+                structure,
+                columns,
+                t,
+                cx,
+            )
+        });
     div()
         .size_full()
         .flex()
         .flex_col()
         .child(render_filter_bar(
             filters,
-            results.read(cx).delegate().columns(),
+            columns,
             engine,
             *next_join,
+            options_button,
+            options_drawer,
             controls,
             t,
         ))
@@ -1113,11 +1144,14 @@ fn render_object(
 ///
 /// A bar is a column, an operator, a value and the joiner to the bar above it,
 /// or the user's own SQL where the column dropdown says so (spec §2.4).
+#[allow(clippy::too_many_arguments)]
 fn render_filter_bar(
     filters: &[FilterRow],
     columns: &[db::Column],
     engine: Engine,
     next_join: Conjunction,
+    options_button: Option<AnyElement>,
+    options_drawer: Option<AnyElement>,
     controls: AnyElement,
     t: Theme,
 ) -> AnyElement {
@@ -1272,9 +1306,11 @@ fn render_filter_bar(
                         },
                     ),
                 )
+                .children(options_button)
                 .child(div().flex_1())
                 .child(controls),
         )
+        .children(options_drawer)
         .into_any_element()
 }
 
@@ -1292,9 +1328,9 @@ fn join_button(id: impl Into<gpui::ElementId>, conjunction: Conjunction, t: Them
 /// clip. The library draws no focus ring on an editor, so this draws the one
 /// an input would have.
 #[derive(IntoElement)]
-struct FilterValue {
-    editor: Entity<EditorState>,
-    raw: bool,
+pub(crate) struct FilterValue {
+    pub(crate) editor: Entity<EditorState>,
+    pub(crate) raw: bool,
 }
 
 impl RenderOnce for FilterValue {

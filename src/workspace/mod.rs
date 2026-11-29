@@ -2025,6 +2025,7 @@ impl Render for Workspace {
         self.restore_objects(window, cx);
         self.resume_released(window, cx);
         self.sync_page_input(window, cx);
+        self.sync_query_options_inputs(window, cx);
         self.sync_row_panel_filter(window, cx);
         self.sync_row_panel_inputs(window, cx);
         self.sync_import_sql(window, cx);
@@ -3123,6 +3124,19 @@ impl Render for Workspace {
                     .on_action(cx.listener(Self::set_filter_operator))
                     .on_action(cx.listener(Self::toggle_filter_join))
                     .on_action(cx.listener(Self::toggle_next_join))
+                    .on_action(cx.listener(Self::toggle_query_options))
+                    .on_action(cx.listener(Self::apply_query_options))
+                    .on_action(cx.listener(Self::reset_query_options))
+                    .on_action(cx.listener(Self::copy_generated_query))
+                    .on_action(cx.listener(Self::open_generated_query))
+                    .on_action(cx.listener(Self::toggle_projection_field))
+                    .on_action(cx.listener(Self::toggle_projection_mode))
+                    .on_action(cx.listener(Self::clear_projection))
+                    .on_action(cx.listener(Self::set_query_hint))
+                    .on_action(cx.listener(Self::set_query_collation))
+                    .on_action(cx.listener(Self::add_sort_field))
+                    .on_action(cx.listener(Self::toggle_sort_field))
+                    .on_action(cx.listener(Self::remove_sort_field))
                     .on_action(cx.listener(Self::new_row))
                     .on_action(cx.listener(Self::save_query))
                     .on_action(cx.listener(Self::save_query_as))

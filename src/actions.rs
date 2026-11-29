@@ -66,6 +66,49 @@ pub(crate) struct RemoveFilter {
     pub(crate) row: usize,
 }
 
+/// Toggle a field in the active collection tab's projection document.
+#[derive(Clone, PartialEq, Eq, Deserialize, Action)]
+#[action(namespace = dbdelve, no_json)]
+pub(crate) struct ToggleProjectionField {
+    pub(crate) field: String,
+}
+
+/// Apply an index hint (empty for planner default) to the active collection tab.
+#[derive(Clone, PartialEq, Eq, Deserialize, Action)]
+#[action(namespace = dbdelve, no_json)]
+pub(crate) struct SetQueryHint {
+    pub(crate) hint: String,
+}
+
+/// Apply a collation document (empty for default) to the active collection tab.
+#[derive(Clone, PartialEq, Eq, Deserialize, Action)]
+#[action(namespace = dbdelve, no_json)]
+pub(crate) struct SetQueryCollation {
+    pub(crate) collation: String,
+}
+
+/// Add a field to the active collection tab's visual sort builder (or flip its
+/// direction if already present).
+#[derive(Clone, PartialEq, Eq, Deserialize, Action)]
+#[action(namespace = dbdelve, no_json)]
+pub(crate) struct AddSortField {
+    pub(crate) field: String,
+}
+
+/// Flip ASC/DESC on a chip in the active collection tab's visual sort builder.
+#[derive(Clone, PartialEq, Eq, Deserialize, Action)]
+#[action(namespace = dbdelve, no_json)]
+pub(crate) struct ToggleSortField {
+    pub(crate) index: usize,
+}
+
+/// Remove a chip from the active collection tab's visual sort builder.
+#[derive(Clone, PartialEq, Eq, Deserialize, Action)]
+#[action(namespace = dbdelve, no_json)]
+pub(crate) struct RemoveSortField {
+    pub(crate) index: usize,
+}
+
 /// Copy the active cell's row to the clipboard in the chosen shape.
 #[derive(Clone, PartialEq, Eq, Deserialize, Action)]
 #[action(namespace = dbdelve, no_json)]
@@ -200,6 +243,13 @@ actions!(
         ClearFilter,
         AddFilter,
         ToggleNextJoin,
+        ToggleQueryOptions,
+        ApplyQueryOptions,
+        ResetQueryOptions,
+        CopyGeneratedQuery,
+        OpenGeneratedQuery,
+        ClearProjection,
+        ToggleProjectionMode,
         NewRow,
         ImportRows,
         ImportRowsFromClipboard,

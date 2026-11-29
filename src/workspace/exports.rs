@@ -216,6 +216,7 @@ impl Workspace {
                     sort,
                     filter,
                     structure,
+                    query_options,
                     ..
                 } = &tab.body
                 else {
@@ -225,9 +226,20 @@ impl Workspace {
                     StructureState::Loaded(structure) => structure.row_key(),
                     _ => Vec::new(),
                 };
+                let options = query_options
+                    .as_ref()
+                    .map(crate::mongo_query_bar::MongoQueryBar::applied_options);
                 Refetch {
                     binding: profile.binding_of(profile.session.active),
-                    ..relation_refetch(engine, &tab.schema, &tab.name, filter, sort, &key)?
+                    ..relation_refetch_with_options(
+                        engine,
+                        &tab.schema,
+                        &tab.name,
+                        filter,
+                        sort,
+                        options.as_ref(),
+                        &key,
+                    )?
                 }
             }
         };
@@ -772,7 +784,19 @@ fn relation_refetch(
     sort: &[SortKey],
     key: &[String],
 ) -> Result<Refetch, &'static str> {
-    let sql = relation_sql(engine, schema, relation, filter, sort, None, 0);
+    relation_refetch_with_options(engine, schema, relation, filter, sort, None, key)
+}
+
+fn relation_refetch_with_options(
+    engine: Engine,
+    schema: &str,
+    relation: &str,
+    filter: &str,
+    sort: &[SortKey],
+    options: Option<&crate::mql::browse::FindOptions>,
+    key: &[String],
+) -> Result<Refetch, &'static str> {
+    let sql = relation_sql_with_options(engine, schema, relation, filter, sort, options, None, 0);
     let sql = sql::is_generated_select(engine, &sql)
         .then(|| sql::paged(engine, &sql, key))
         .flatten()

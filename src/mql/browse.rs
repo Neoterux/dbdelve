@@ -287,6 +287,31 @@ fn listed(text: &str, stage: Range<usize>) -> Option<Range<usize>> {
     }
 }
 
+/// Compass-style find options for a MongoDB collection preview tab.
+///
+/// Empty string fields mean "not set" and emit nothing, so `FindOptions::default()`
+/// produces the exact same statement as [`find_preview`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FindOptions {
+    /// Projection document (e.g. `{"name": 1, "email": 1}`), empty for none.
+    pub(crate) projection: String,
+    /// Index hint: quoted index name (`"email_1"`) or key document (`{"email": 1}`).
+    pub(crate) hint: String,
+    /// Collation document (e.g. `{"locale": "en", "strength": 2}`), empty for default.
+    pub(crate) collation: String,
+    /// Server-side query time limit in milliseconds (positive integer).
+    pub(crate) max_time_ms: Option<u64>,
+}
+
+impl FindOptions {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.projection.trim().is_empty()
+            && self.hint.trim().is_empty()
+            && self.collation.trim().is_empty()
+            && self.max_time_ms.is_none()
+    }
+}
+
 /// A collection's page, as an object tab runs it: `explorer::preview_sql`'s
 /// Mongo arm. `filter` is a filter document's text, empty for every document.
 /// A zero offset is left out, as the SQL previews leave out `OFFSET 0`.
@@ -296,7 +321,41 @@ pub(crate) fn find_preview(
     limit: Option<usize>,
     offset: usize,
 ) -> String {
-    let mut statement = format!("{}.find({})", handle(collection), or_all(filter));
+    find_preview_with_options(collection, filter, &FindOptions::default(), limit, offset)
+}
+
+/// [`find_preview`] extended with Compass-style find options: optional
+/// projection as `find`'s second argument, then cursor methods in canonical
+/// order (`.hint()`, `.collation()`, `.maxTimeMS()`, `.skip()`, `.limit()`).
+/// `with_order_by` splices `.sort()` directly after `find(...)`.
+pub(crate) fn find_preview_with_options(
+    collection: &str,
+    filter: &str,
+    options: &FindOptions,
+    limit: Option<usize>,
+    offset: usize,
+) -> String {
+    let projection = options.projection.trim();
+    let mut statement = if projection.is_empty() {
+        format!("{}.find({})", handle(collection), or_all(filter))
+    } else {
+        format!(
+            "{}.find({}, {projection})",
+            handle(collection),
+            or_all(filter)
+        )
+    };
+    let hint = options.hint.trim();
+    if !hint.is_empty() {
+        statement.push_str(&format!(".hint({hint})"));
+    }
+    let collation = options.collation.trim();
+    if !collation.is_empty() {
+        statement.push_str(&format!(".collation({collation})"));
+    }
+    if let Some(ms) = options.max_time_ms {
+        statement.push_str(&format!(".maxTimeMS({ms})"));
+    }
     if offset > 0 {
         statement.push_str(&format!(".skip({offset})"));
     }
@@ -365,13 +424,12 @@ fn or_all(filter: &str) -> &str {
 /// statement an object tab could have generated, and nothing else.
 ///
 /// Read whole and then written again from its own parts -- the collection, the
-/// filter's text, the sort, the page -- with the builders above, and admitted
-/// only when that is `text` exactly. So a second argument (a projection), a
-/// cursor method the preview does not write, another database, or a second
-/// statement are all refused without a list of them to keep up. The filter is
-/// the one part taken as written, which is why it is checked here too:
-/// a document, running no JavaScript on the server ([`runs_code`]). A limit of
-/// zero is refused, since to the server it is no limit at all.
+/// filter's text, optional projection, sort, hint, collation, maxTimeMS, skip,
+/// and limit -- with the builders above, and admitted only when that is `text`
+/// exactly. Every user-supplied document (filter, projection, document hint,
+/// collation) is checked against [`runs_code`] so server-side JavaScript is
+/// refused at any depth, and `classify` must agree it is a pure read. A limit,
+/// skip, or maxTimeMS of zero is refused.
 pub(crate) fn is_generated_read(text: &str) -> bool {
     let Ok(statements) = parse(text) else {
         return false;
@@ -391,46 +449,142 @@ pub(crate) fn is_generated_read(text: &str) -> bool {
     else {
         return false;
     };
-    let [filter] = call.args.as_slice() else {
-        return false;
-    };
-    if !matches!(filter.value, Value::Document(_)) || runs_code(&filter.value) {
-        return false;
-    }
-    let filter = &text[filter.span.clone()];
-    let rebuilt = match (call.method, cursor.as_slice()) {
-        (Method::CountDocuments, []) => Some(count_documents(collection, filter)),
-        (Method::Find, chain) => paged_find(collection, filter, chain),
+    let rebuilt = match call.method {
+        Method::CountDocuments if cursor.is_empty() => match call.args.as_slice() {
+            [filter] if matches!(filter.value, Value::Document(_)) && !runs_code(&filter.value) => {
+                Some(count_documents(collection, &text[filter.span.clone()]))
+            }
+            _ => None,
+        },
+        Method::Find => {
+            let (filter, projection) = match call.args.as_slice() {
+                [filter] => (filter, None),
+                [filter, projection] => (filter, Some(projection)),
+                _ => return false,
+            };
+            if !matches!(filter.value, Value::Document(_)) || runs_code(&filter.value) {
+                return false;
+            }
+            let projection_text = match projection {
+                None => None,
+                Some(projection) => {
+                    if !matches!(projection.value, Value::Document(_))
+                        || runs_code(&projection.value)
+                    {
+                        return false;
+                    }
+                    Some(&text[projection.span.clone()])
+                }
+            };
+            paged_find(
+                text,
+                collection,
+                &text[filter.span.clone()],
+                projection_text,
+                cursor.as_slice(),
+            )
+        }
         _ => None,
     };
     rebuilt.as_deref() == Some(text) && classify(text) == Verdict::READ
 }
 
-/// A `find`'s chain written again the way [`find_preview`] and
+/// A `find`'s chain written again the way [`find_preview_with_options`] and
 /// [`with_order_by`] write it, or `None` for a chain neither writes.
-fn paged_find(collection: &str, filter: &str, chain: &[Call<CursorMethod>]) -> Option<String> {
-    let (sort, page) = match chain {
-        [sort, page @ ..] if sort.method == CursorMethod::Sort => (Some(sort), page),
-        page => (None, page),
-    };
-    let count = |call: &Call<CursorMethod>| match call.args.as_slice() {
-        [argument] => integer(&argument.value).and_then(|n| usize::try_from(n).ok()),
-        _ => None,
-    };
-    let (offset, limit) = match page {
-        [skip, limit]
-            if skip.method == CursorMethod::Skip && limit.method == CursorMethod::Limit =>
+///
+/// Enforces canonical order: `Sort`, `Hint`, `Collation`, `MaxTimeMs`, `Skip`,
+/// `Limit`, each at most once, with no duplicates or extra cursor methods.
+fn paged_find(
+    text: &str,
+    collection: &str,
+    filter: &str,
+    projection: Option<&str>,
+    mut chain: &[Call<CursorMethod>],
+) -> Option<String> {
+    fn take<'a>(
+        chain: &mut &'a [Call<CursorMethod>],
+        method: CursorMethod,
+    ) -> Option<&'a Call<CursorMethod>> {
+        if let Some((head, tail)) = chain.split_first()
+            && head.method == method
         {
-            (count(skip)?, Some(count(limit)?))
+            *chain = tail;
+            Some(head)
+        } else {
+            None
         }
-        [limit] if limit.method == CursorMethod::Limit => (0, Some(count(limit)?)),
-        [] => (0, None),
-        _ => return None,
+    }
+    let sort = take(&mut chain, CursorMethod::Sort);
+    let hint = match take(&mut chain, CursorMethod::Hint) {
+        Some(call) => {
+            let [arg] = call.args.as_slice() else {
+                return None;
+            };
+            match &arg.value {
+                Value::String(name) if !name.is_empty() => text[arg.span.clone()].to_owned(),
+                Value::Document(_) if !runs_code(&arg.value) => text[arg.span.clone()].to_owned(),
+                _ => return None,
+            }
+        }
+        None => String::new(),
     };
-    if limit == Some(0) {
+    let collation = match take(&mut chain, CursorMethod::Collation) {
+        Some(call) => {
+            let [arg] = call.args.as_slice() else {
+                return None;
+            };
+            if !matches!(arg.value, Value::Document(_)) || runs_code(&arg.value) {
+                return None;
+            }
+            text[arg.span.clone()].to_owned()
+        }
+        None => String::new(),
+    };
+    let max_time_ms = match take(&mut chain, CursorMethod::MaxTimeMs) {
+        Some(call) => {
+            let [arg] = call.args.as_slice() else {
+                return None;
+            };
+            let ms = integer(&arg.value)
+                .and_then(|n| u64::try_from(n).ok())
+                .filter(|&n| n > 0)?;
+            Some(ms)
+        }
+        None => None,
+    };
+    let offset = match take(&mut chain, CursorMethod::Skip) {
+        Some(call) => {
+            let [arg] = call.args.as_slice() else {
+                return None;
+            };
+            integer(&arg.value)
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|&n| n > 0)?
+        }
+        None => 0,
+    };
+    let limit = match take(&mut chain, CursorMethod::Limit) {
+        Some(call) => {
+            let [arg] = call.args.as_slice() else {
+                return None;
+            };
+            let n = integer(&arg.value)
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|&n| n > 0)?;
+            Some(n)
+        }
+        None => None,
+    };
+    if !chain.is_empty() {
         return None;
     }
-    let preview = find_preview(collection, filter, limit, offset);
+    let options = FindOptions {
+        projection: projection.unwrap_or_default().to_owned(),
+        hint,
+        collation,
+        max_time_ms,
+    };
+    let preview = find_preview_with_options(collection, filter, &options, limit, offset);
     match sort {
         None => Some(preview),
         Some(sort) => {
@@ -460,6 +614,227 @@ fn runs_code(value: &Value) -> bool {
         Value::Array(items) => items.iter().any(runs_code),
         _ => false,
     }
+}
+
+/// Validates a single object literal with no server-side JavaScript operators
+/// and no trailing code or comments outside the literal.
+pub(crate) fn raw_document(text: &str) -> Option<String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let open = "db.c.find(\n";
+    let probe = format!("{open}{text}\n)");
+    let statements = parse(&probe).ok()?;
+    let [
+        Statement {
+            target: Target::Collection { call, cursor, .. },
+            ..
+        },
+    ] = statements.as_slice()
+    else {
+        return None;
+    };
+    if !cursor.is_empty() {
+        return None;
+    }
+    let [argument] = call.args.as_slice() else {
+        return None;
+    };
+    (argument.span == (open.len()..open.len() + text.len())
+        && matches!(argument.value, Value::Document(_))
+        && !runs_code(&argument.value)
+        && classify(&probe) == Verdict::READ)
+        .then(|| text.to_owned())
+}
+
+/// Whether `text` parses as a single document containing a forbidden JS
+/// operator (`$where`, `$function`, `$accumulator`), so callers can explain why
+/// a syntactically valid document was refused.
+pub(crate) fn contains_js_operator(text: &str) -> bool {
+    let text = text.trim();
+    if text.is_empty() {
+        return false;
+    }
+    let open = "db.c.find(\n";
+    let probe = format!("{open}{text}\n)");
+    let Ok(statements) = parse(&probe) else {
+        return false;
+    };
+    let [
+        Statement {
+            target: Target::Collection { call, cursor, .. },
+            ..
+        },
+    ] = statements.as_slice()
+    else {
+        return false;
+    };
+    cursor.is_empty()
+        && matches!(
+            call.args.as_slice(),
+            [argument] if argument.span == (open.len()..open.len() + text.len())
+                && matches!(argument.value, Value::Document(_))
+                && runs_code(&argument.value)
+        )
+}
+
+/// Validates an index hint: a key document like `{email: 1}`, a quoted string
+/// literal like `"email_1"` / `'email_1'`, or a bare index name like `email_1`
+/// (safely JSON-quoted).
+pub(crate) fn raw_hint(text: &str) -> Option<String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if text.starts_with('{') {
+        return raw_document(text);
+    }
+    if text.starts_with(['"', '\'']) {
+        let open = "db.c.find({}).hint(\n";
+        let probe = format!("{open}{text}\n)");
+        let statements = parse(&probe).ok()?;
+        let [
+            Statement {
+                target: Target::Collection { cursor, .. },
+                ..
+            },
+        ] = statements.as_slice()
+        else {
+            return None;
+        };
+        let [hint_call] = cursor.as_slice() else {
+            return None;
+        };
+        if hint_call.method != CursorMethod::Hint {
+            return None;
+        }
+        let [argument] = hint_call.args.as_slice() else {
+            return None;
+        };
+        if argument.span != (open.len()..open.len() + text.len()) {
+            return None;
+        }
+        let Value::String(name) = &argument.value else {
+            return None;
+        };
+        return (!name.is_empty()).then(|| quoted(name));
+    }
+    // Reject broken syntax, array literals, numbers, or injection tokens
+    // rather than silently quoting them into an index name.
+    if text.starts_with(['}', '[', ']'])
+        || text.contains(['(', ')', ';', '{', '}', '\n', '\r'])
+        || text.chars().all(|c| c.is_ascii_digit())
+    {
+        return None;
+    }
+    Some(quoted(text))
+}
+
+/// Standard MongoDB collation presets offered by the Compass query bar.
+pub(crate) fn collation_presets() -> &'static [(&'static str, &'static str)] {
+    &[
+        ("Default", ""),
+        (
+            "Case-insensitive (en)",
+            r#"{"locale": "en", "strength": 2}"#,
+        ),
+        (
+            "Case & Accent-insensitive (en)",
+            r#"{"locale": "en", "strength": 1}"#,
+        ),
+        (
+            "Numeric ordering (en)",
+            r#"{"locale": "en", "numericOrdering": true}"#,
+        ),
+        ("Simple binary", r#"{"locale": "simple"}"#),
+    ]
+}
+
+/// Builds a projection document of included (`1`) or excluded (`0`) fields.
+/// Returns empty string when `fields` has no valid field names.
+pub(crate) fn projection_document(include: bool, fields: &[String]) -> String {
+    let flag = if include { 1 } else { 0 };
+    let parts: Vec<String> = fields
+        .iter()
+        .filter(|field| !field.is_empty() && !field.starts_with('$'))
+        .map(|field| format!("{}: {flag}", quoted(field)))
+        .collect();
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("{{{}}}", parts.join(", "))
+    }
+}
+
+/// Parses a plain projection document of `0`/`1`/`false`/`true` entries into
+/// ordered `(field, included)` pairs. Returns `None` for expressions or invalid
+/// documents.
+pub(crate) fn projection_entries(text: &str) -> Option<Vec<(String, bool)>> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Some(Vec::new());
+    }
+    let open = "db.c.find({}, \n";
+    let probe = format!("{open}{text}\n)");
+    let statements = parse(&probe).ok()?;
+    let [
+        Statement {
+            target: Target::Collection { call, cursor, .. },
+            ..
+        },
+    ] = statements.as_slice()
+    else {
+        return None;
+    };
+    if !cursor.is_empty() {
+        return None;
+    }
+    let [_, projection] = call.args.as_slice() else {
+        return None;
+    };
+    if projection.span != (open.len()..open.len() + text.len()) {
+        return None;
+    }
+    let Value::Document(fields) = &projection.value else {
+        return None;
+    };
+    fields
+        .iter()
+        .map(|(name, value)| {
+            if name.is_empty() || name.starts_with('$') {
+                return None;
+            }
+            let flag = match value {
+                Value::Bool(b) => *b,
+                other => match integer(other)? {
+                    1 => true,
+                    0 => false,
+                    _ => return None,
+                },
+            };
+            Some((name.clone(), flag))
+        })
+        .collect()
+}
+
+/// Quotes a field or index name as a JSON/mongosh string literal.
+pub(crate) fn quoted_string(text: &str) -> String {
+    quoted(text)
+}
+
+/// Parses a uniform inclusion (`true`) or exclusion (`false`) projection
+/// document. Empty text returns `Some((true, Vec::new()))`.
+pub(crate) fn projection_fields(text: &str) -> Option<(bool, Vec<String>)> {
+    let entries = projection_entries(text)?;
+    let Some((_, first)) = entries.first() else {
+        return Some((true, Vec::new()));
+    };
+    let first = *first;
+    entries
+        .iter()
+        .all(|(_, flag)| *flag == first)
+        .then(|| (first, entries.into_iter().map(|(name, _)| name).collect()))
 }
 
 /// A raw filter bar's text as it goes into the filter: as typed when it is one
@@ -568,6 +943,20 @@ pub(crate) fn filter_predicate(
                 literal(low),
                 literal(high)
             )
+        }
+        Operator::Exists => r#"{"$exists": true}"#.to_owned(),
+        Operator::NotExists => r#"{"$exists": false}"#.to_owned(),
+        Operator::BsonType => {
+            let kind = value.trim();
+            if kind.is_empty() {
+                return None;
+            }
+            format!("{{\"$type\": {}}}", quoted(kind))
+        }
+        Operator::ArraySize => {
+            let size: u64 = value.trim().parse().ok()?;
+            let size = i64::try_from(size).ok()?;
+            format!("{{\"$size\": {size}}}")
         }
     };
     Some(format!("{{{}: {condition}}}", quoted(field)))
@@ -1018,12 +1407,27 @@ mod tests {
             // A limit of zero is none to the server, which the builders
             // spell by writing no limit.
             r#"db.getCollection("c").find({}).limit(0)"#,
-            r#"db.getCollection("c").find({}).skip(5)"#,
-            // Anything beyond the shape: a projection, another cursor method,
-            // another database, a skip of zero, an order the builders do not
-            // write, another spelling, a second statement.
-            r#"db.getCollection("c").find({}, {secret: 0}).limit(100)"#,
+            r#"db.getCollection("c").find({}).maxTimeMS(0)"#,
+            r#"db.getCollection("c").find({}).maxTimeMS(-1)"#,
+            // Server-side JavaScript in projection, hint, or collation.
+            r#"db.getCollection("c").find({}, {$where: "1"}).limit(100)"#,
+            r#"db.getCollection("c").find({}, {x: {$function: {body: "x", args: [], lang: "js"}}}).limit(100)"#,
+            r#"db.getCollection("c").find({}).hint({$where: "1"}).limit(100)"#,
+            r#"db.getCollection("c").find({}).collation({locale: "en", $accumulator: {}}).limit(100)"#,
+            // Non-document projection, 3rd arg, empty hint string, non-doc collation.
+            r#"db.getCollection("c").find({}, "name").limit(100)"#,
+            r#"db.getCollection("c").find({}, {a: 1}, {limit: 1}).limit(100)"#,
+            r#"db.getCollection("c").find({}).hint("").limit(100)"#,
+            r#"db.getCollection("c").find({}).hint(1).limit(100)"#,
+            r#"db.getCollection("c").find({}).collation("en").limit(100)"#,
+            // Duplicates and wrong cursor order.
+            r#"db.getCollection("c").find({}).hint("a").hint("b").limit(100)"#,
+            r#"db.getCollection("c").find({}).collation({locale: "en"}).hint("a").limit(100)"#,
+            r#"db.getCollection("c").find({}).maxTimeMS(100).collation({locale: "en"}).limit(100)"#,
+            r#"db.getCollection("c").find({}).skip(5).maxTimeMS(100).limit(100)"#,
             r#"db.getCollection("c").find({}).limit(100).maxTimeMS(1)"#,
+            r#"db.getCollection("c").find({}).projection({a: 1}).limit(100)"#,
+            r#"db.getCollection("c").find({}).comment("hi").limit(100)"#,
             r#"db.getCollection("c").find({}).limit(100).explain()"#,
             r#"db.getSiblingDB("admin").getCollection("c").find({}).limit(100)"#,
             r#"db.getCollection("c").find({}).skip(0).limit(100)"#,
@@ -1275,5 +1679,191 @@ mod tests {
             filter_predicate("say \"hi\"", None, Operator::IsNull, "").as_deref(),
             Some(r#"{"say \"hi\"": null}"#)
         );
+    }
+
+    #[test]
+    fn find_options_default_matches_find_preview_byte_for_byte() {
+        for (coll, filter, limit, offset) in [
+            ("users", "", Some(100), 0),
+            ("users", "{active: true}", Some(50), 25),
+            ("my \"odd\".coll", "", None, 0),
+            ("events", "{a: 1}", None, 5),
+        ] {
+            let a = find_preview(coll, filter, limit, offset);
+            let b = find_preview_with_options(coll, filter, &FindOptions::default(), limit, offset);
+            assert_eq!(a, b);
+            assert!(is_generated_read(&b), "{b} refused");
+        }
+    }
+
+    #[test]
+    fn find_preview_with_options_emits_canonical_chain_and_passes_gate() {
+        let options = FindOptions {
+            projection: r#"{"name": 1, "email": 1}"#.into(),
+            hint: r#""email_1""#.into(),
+            collation: r#"{"locale": "en", "strength": 2}"#.into(),
+            max_time_ms: Some(2500),
+        };
+        let preview = find_preview_with_options("users", "{active: true}", &options, Some(50), 10);
+        assert_eq!(
+            preview,
+            r#"db.getCollection("users").find({active: true}, {"name": 1, "email": 1}).hint("email_1").collation({"locale": "en", "strength": 2}).maxTimeMS(2500).skip(10).limit(50)"#
+        );
+        assert!(is_generated_read(&preview), "{preview}");
+
+        let with_sort = sorted(&preview, &[key("createdAt", false), key("name", true)]);
+        assert_eq!(
+            with_sort,
+            r#"db.getCollection("users").find({active: true}, {"name": 1, "email": 1}).sort({"createdAt": -1, "name": 1}).hint("email_1").collation({"locale": "en", "strength": 2}).maxTimeMS(2500).skip(10).limit(50)"#
+        );
+        assert!(is_generated_read(&with_sort), "{with_sort}");
+
+        // Document hint and skip without limit are also admitted.
+        let doc_hint = FindOptions {
+            hint: r#"{"email": 1}"#.into(),
+            ..FindOptions::default()
+        };
+        let skip_only = find_preview_with_options("users", "", &doc_hint, None, 5);
+        assert_eq!(
+            skip_only,
+            r#"db.getCollection("users").find({}).hint({"email": 1}).skip(5)"#
+        );
+        assert!(is_generated_read(&skip_only), "{skip_only}");
+    }
+
+    #[test]
+    fn raw_document_validates_single_safe_object_literal() {
+        assert_eq!(raw_document(" {name: 1} ").as_deref(), Some("{name: 1}"));
+        assert_eq!(
+            raw_document(r#"{"locale": "en", "strength": 2}"#).as_deref(),
+            Some(r#"{"locale": "en", "strength": 2}"#)
+        );
+        for bad in [
+            "",
+            "   ",
+            "{name: 1",
+            "\"str\"",
+            "[1, 2]",
+            "{a: 1}, {b: 2}",
+            "{a: 1}).drop(",
+            "{a: 1} // trailing",
+            "{$where: '1'}",
+            "{x: {$function: {body: 'x', args: [], lang: 'js'}}}",
+            "{$expr: {$accumulator: {}}}",
+        ] {
+            assert_eq!(raw_document(bad), None, "{bad} should be rejected");
+        }
+        assert!(contains_js_operator("{$where: '1'}"));
+        assert!(!contains_js_operator("{name: 1}"));
+        assert!(!contains_js_operator("{broken"));
+    }
+
+    #[test]
+    fn raw_hint_handles_documents_quoted_strings_and_bare_index_names() {
+        assert_eq!(raw_hint("{email: 1}").as_deref(), Some("{email: 1}"));
+        assert_eq!(raw_hint(r#""email_1""#).as_deref(), Some(r#""email_1""#));
+        assert_eq!(raw_hint("'email_1'").as_deref(), Some(r#""email_1""#));
+        assert_eq!(raw_hint("email_1").as_deref(), Some(r#""email_1""#));
+        assert_eq!(raw_hint("_id_").as_deref(), Some(r#""_id_""#));
+        for bad in [
+            "",
+            "  ",
+            "\"\"",
+            "''",
+            "{email: 1",
+            "\"unclosed",
+            "{$where: '1'}",
+            "email_1).drop()",
+            "email_1; db.c.drop()",
+            "[1, 2]",
+            "123",
+        ] {
+            assert_eq!(raw_hint(bad), None, "{bad} should be rejected");
+        }
+    }
+
+    #[test]
+    fn collation_presets_and_projection_helpers_produce_valid_options() {
+        for (label, doc) in collation_presets() {
+            if doc.is_empty() {
+                assert_eq!(*label, "Default");
+            } else {
+                assert_eq!(raw_document(doc).as_deref(), Some(*doc), "{label}");
+                let opts = FindOptions {
+                    collation: (*doc).to_owned(),
+                    ..FindOptions::default()
+                };
+                let query = find_preview_with_options("c", "", &opts, Some(10), 0);
+                assert!(is_generated_read(&query), "{label}: {query}");
+            }
+        }
+        assert_eq!(projection_document(true, &[]), "");
+        assert_eq!(
+            projection_document(true, &["name".into(), "email".into()]),
+            r#"{"name": 1, "email": 1}"#
+        );
+        assert_eq!(
+            projection_document(false, &["secret".into()]),
+            r#"{"secret": 0}"#
+        );
+        assert_eq!(
+            projection_fields(r#"{"name": 1, "email": 1}"#),
+            Some((true, vec!["name".into(), "email".into()]))
+        );
+        assert_eq!(
+            projection_fields(r#"{"secret": 0}"#),
+            Some((false, vec!["secret".into()]))
+        );
+        assert_eq!(projection_fields(""), Some((true, vec![])));
+        assert_eq!(projection_fields(r#"{"name": 1, "_id": 0}"#), None);
+        assert_eq!(
+            projection_entries(r#"{"name": 1, "_id": 0}"#),
+            Some(vec![("name".into(), true), ("_id".into(), false)])
+        );
+    }
+
+    #[test]
+    fn mongo_specific_filter_operators_emit_expected_mql_and_pass_gate() {
+        assert_eq!(
+            filter_predicate("bio", None, Operator::Exists, "").as_deref(),
+            Some(r#"{"bio": {"$exists": true}}"#)
+        );
+        assert_eq!(
+            filter_predicate("bio", None, Operator::NotExists, "").as_deref(),
+            Some(r#"{"bio": {"$exists": false}}"#)
+        );
+        assert_eq!(
+            filter_predicate("age", None, Operator::BsonType, " int ").as_deref(),
+            Some(r#"{"age": {"$type": "int"}}"#)
+        );
+        assert_eq!(
+            filter_predicate("age", None, Operator::BsonType, "  "),
+            None
+        );
+        assert_eq!(
+            filter_predicate("tags", None, Operator::ArraySize, "3").as_deref(),
+            Some(r#"{"tags": {"$size": 3}}"#)
+        );
+        assert_eq!(
+            filter_predicate("tags", None, Operator::ArraySize, "0").as_deref(),
+            Some(r#"{"tags": {"$size": 0}}"#)
+        );
+        assert_eq!(
+            filter_predicate("tags", None, Operator::ArraySize, "-1"),
+            None
+        );
+        assert_eq!(
+            filter_predicate("tags", None, Operator::ArraySize, "abc"),
+            None
+        );
+        for (op, val) in [
+            (Operator::Exists, ""),
+            (Operator::NotExists, ""),
+            (Operator::BsonType, "objectId"),
+            (Operator::ArraySize, "2"),
+        ] {
+            let pred = filter_predicate("f", None, op, val).unwrap();
+            assert!(is_generated_read(&filtered(&pred)), "{pred}");
+        }
     }
 }
