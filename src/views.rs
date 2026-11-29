@@ -45,7 +45,8 @@ use crate::{
         ToggleFilterJoin, ToggleNextJoin, ToggleResults, ToggleRowPanel,
     },
     db,
-    db::{Engine, ExplainMode, RoutineKind, Target},
+    db::{Engine, ExplainMode, ResultViewMode, RoutineKind, Target},
+    document_view::{DocumentViewState, render_document_results, render_view_toolbar},
     explain::{
         self, LabelPart,
         analysis::{Basis, Direction, Misestimate, Tier, percent_text},
@@ -398,6 +399,8 @@ fn render_query_surface(
             shown_state,
             shown_grid,
             Some(tab),
+            tab.result_view,
+            &tab.doc_view,
             tab.row_panel_folded,
             tab.row_panel_editing,
             &tab.row_panel_split,
@@ -1075,6 +1078,8 @@ fn render_object(
         row_panel_editing,
         row_panel_split,
         query_options,
+        result_view,
+        doc_view,
         ..
     } = &tab.body
     else {
@@ -1126,6 +1131,8 @@ fn render_object(
             query,
             results,
             None,
+            *result_view,
+            doc_view,
             *row_panel_folded,
             *row_panel_editing,
             row_panel_split,
@@ -1646,6 +1653,8 @@ fn render_results(
     query: &QueryState,
     results: &Entity<TableState<ResultGrid>>,
     query_tab: Option<&QueryTab>,
+    result_view: ResultViewMode,
+    doc_view: &DocumentViewState,
     folded: bool,
     editing: bool,
     split: &Entity<ResizableState>,
@@ -1728,6 +1737,7 @@ fn render_results(
     // falls through to the grid, and the status bar says the run is going.
     // The spinner is only for the wait before the first row.
     let has_rows = results.read(cx).delegate().rows_count(cx) > 0;
+    let doc_count = results.read(cx).delegate().result().rows.len();
 
     // The two loading states, overlaid on the grid rather than replacing it
     // (below). Opening a tab focuses the grid before its first result lands,
@@ -1998,7 +2008,27 @@ fn render_results(
                         .child(overlay),
                 )
                 .into_any_element(),
-            None => grid,
+            None => {
+                let main_view = match result_view {
+                    ResultViewMode::Document | ResultViewMode::Json if has_rows => {
+                        render_document_results(result_view, results, doc_view, scope, cx)
+                    }
+                    _ => grid,
+                };
+                if engine.prefers_document_view() && has_rows {
+                    div()
+                        .size_full()
+                        .min_h_0()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(render_view_toolbar(result_view, doc_view, doc_count, cx))
+                        .child(div().flex_1().min_h_0().min_w_0().child(main_view))
+                        .into_any_element()
+                } else {
+                    main_view
+                }
+            }
         },
     };
 

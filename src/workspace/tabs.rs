@@ -5,7 +5,11 @@
 
 use super::sidebar::front_row_id;
 use super::*;
-use crate::actions::{FocusSidebar, OpenSidebarItem, ToggleResults, ToggleResultsFocus};
+use crate::actions::{
+    FocusSidebar, OpenSidebarItem, SetResultView, ToggleResults, ToggleResultsFocus,
+};
+use crate::db::ResultViewMode;
+use crate::document_view::DocumentViewState;
 use crate::explorer::Shortcut;
 use crate::session::{AfterEdits, PendingDiscard};
 use crate::sidebar::{ViewMode, connection_row};
@@ -310,6 +314,211 @@ impl Workspace {
                 _ => None,
             },
         }
+    }
+
+    /// The tab in front's result view mode and document view state, or `None`
+    /// for tabs that carry no result grid.
+    pub(crate) fn active_doc_view(
+        &mut self,
+    ) -> Option<(&mut ResultViewMode, &mut DocumentViewState)> {
+        let session = &mut self.profile_mut()?.session;
+        match session.active {
+            Tab::Query(id) => session
+                .query_tab_mut(id)
+                .map(|tab| (&mut tab.result_view, &mut tab.doc_view)),
+            Tab::Object(id) => match &mut session.objects.iter_mut().find(|tab| tab.id == id)?.body
+            {
+                ObjectBody::Relation {
+                    result_view,
+                    doc_view,
+                    ..
+                } => Some((result_view, doc_view)),
+                _ => None,
+            },
+        }
+    }
+
+    pub(crate) fn set_result_view_action(
+        &mut self,
+        action: &SetResultView,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_result_view_mode(action.mode, cx);
+    }
+
+    pub(crate) fn set_result_view_mode(&mut self, mode: ResultViewMode, cx: &mut Context<Self>) {
+        if let Some((view_mode, _)) = self.active_doc_view() {
+            *view_mode = mode;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn toggle_doc_collapsed(&mut self, row: usize, cx: &mut Context<Self>) {
+        if let Some((_, doc_view)) = self.active_doc_view() {
+            doc_view.toggle_doc_collapsed(row);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn toggle_doc_path(&mut self, row: usize, path: String, cx: &mut Context<Self>) {
+        if let Some((_, doc_view)) = self.active_doc_view() {
+            doc_view.toggle_path(row, path);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn toggle_doc_wrap(&mut self, cx: &mut Context<Self>) {
+        if let Some((_, doc_view)) = self.active_doc_view() {
+            doc_view.toggle_global_wrap();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn toggle_doc_field_wrap(
+        &mut self,
+        row: usize,
+        path: String,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((_, doc_view)) = self.active_doc_view() {
+            doc_view.toggle_field_wrap(row, path);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn expand_all_docs(&mut self, cx: &mut Context<Self>) {
+        if let Some((_, doc_view)) = self.active_doc_view() {
+            doc_view.expand_all();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn collapse_all_docs(&mut self, doc_count: usize, cx: &mut Context<Self>) {
+        if let Some((_, doc_view)) = self.active_doc_view() {
+            doc_view.collapse_all(doc_count);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn toggle_doc_types(&mut self, cx: &mut Context<Self>) {
+        if let Some((_, doc_view)) = self.active_doc_view() {
+            doc_view.show_types = !doc_view.show_types;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn toggle_doc_schema_strip(&mut self, cx: &mut Context<Self>) {
+        if let Some((_, doc_view)) = self.active_doc_view() {
+            doc_view.show_schema_strip = !doc_view.show_schema_strip;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn copy_doc_json(&mut self, row: usize, cx: &mut Context<Self>) {
+        let Some(results) = self
+            .profile()
+            .and_then(|profile| profile.session.active_results())
+            .cloned()
+        else {
+            return;
+        };
+        let Some(json) = self.active_doc_view().and_then(|(_, doc_view)| {
+            let delegate = results.read(cx).delegate();
+            doc_view.json_for_row(delegate, row)
+        }) else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(json));
+
+        let tab = self.profile().map(|p| (p.id.clone(), p.session.active));
+        if let Some((_, doc_view)) = self.active_doc_view() {
+            doc_view.copied_doc = Some(row);
+        }
+        cx.notify();
+
+        let Some((profile_id, tab_id)) = tab else {
+            return;
+        };
+        cx.spawn(async move |workspace, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(1500))
+                .await;
+            let _ = workspace.update(cx, |workspace, cx| {
+                let Some(profile) = workspace.profiles.iter_mut().find(|p| p.id == profile_id)
+                else {
+                    return;
+                };
+                let doc_view = match tab_id {
+                    Tab::Query(id) => profile.session.query_tab_mut(id).map(|t| &mut t.doc_view),
+                    Tab::Object(id) => profile
+                        .session
+                        .objects
+                        .iter_mut()
+                        .find(|t| t.id == id)
+                        .and_then(|t| match &mut t.body {
+                            ObjectBody::Relation { doc_view, .. } => Some(doc_view),
+                            _ => None,
+                        }),
+                };
+                if let Some(doc_view) = doc_view
+                    && doc_view.copied_doc == Some(row)
+                {
+                    doc_view.copied_doc = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn copy_doc_value(&mut self, value: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(value));
+    }
+
+    pub(crate) fn select_doc_row(
+        &mut self,
+        row: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(results) = self
+            .profile()
+            .and_then(|profile| profile.session.active_results())
+            .cloned()
+        else {
+            return;
+        };
+        results.focus_handle(cx).focus(window, cx);
+        results.update(cx, |table, cx| {
+            table.set_selected_row(row, cx);
+            table.delegate_mut().select_row(row);
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn inspect_doc_row(
+        &mut self,
+        row: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_doc_row(row, window, cx);
+        if let Some((folded, _, _)) = self.active_row_panel() {
+            *folded = false;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn delete_doc_row(
+        &mut self,
+        row: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_doc_row(row, window, cx);
+        self.delete_row(&DeleteRow, window, cx);
     }
 
     /// Give Edit mode an input for every editable field of the selected row,

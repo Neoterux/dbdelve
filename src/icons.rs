@@ -30,7 +30,7 @@ const PIN_FILLED_DATA: IconData = IconData {
     ..*icondata_lu::LuPin
 };
 
-const ICONS: [(&str, &IconData); 97] = [
+const ICONS: [(&str, &IconData); 98] = [
     ("icons/git-fork.svg", icondata_lu::LuGitFork),
     ("icons/chevron-down.svg", icondata_lu::LuChevronDown),
     ("icons/chevron-right.svg", icondata_lu::LuChevronRight),
@@ -137,6 +137,7 @@ const ICONS: [(&str, &IconData); 97] = [
     ("icons/harness-claude.svg", icondata_si::SiClaude),
     ("icons/harness-codex.svg", icondata_si::SiOpenai),
     ("icons/harness-antigravity.svg", icondata_si::SiGooglegemini),
+    ("icons/wrap-text.svg", icondata_lu::LuWrapText),
 ];
 
 /// The Model Context Protocol's mark, the three strokes of the protocol's own
@@ -302,6 +303,10 @@ pub mod icon {
     pub const HARNESS_CLAUDE: &str = "icons/harness-claude.svg";
     pub const HARNESS_CODEX: &str = "icons/harness-codex.svg";
     pub const HARNESS_ANTIGRAVITY: &str = "icons/harness-antigravity.svg";
+    /// Document view toolbar: Documents tree, JSON view, and Wrap/Unwrap long text.
+    pub const LIST_TREE: &str = "icons/list-tree.svg";
+    pub const BRACES: &str = "icons/braces.svg";
+    pub const WRAP_TEXT: &str = "icons/wrap-text.svg";
 }
 
 pub fn icon(path: &'static str) -> Icon {
@@ -470,6 +475,9 @@ mod tests {
             icon::HARNESS_CLAUDE,
             icon::HARNESS_CODEX,
             icon::HARNESS_ANTIGRAVITY,
+            icon::LIST_TREE,
+            icon::BRACES,
+            icon::WRAP_TEXT,
         ] {
             assert_draws(path);
         }
