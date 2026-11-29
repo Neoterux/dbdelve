@@ -3763,6 +3763,11 @@ impl Workspace {
                         }
                     };
                     columns.borrow_mut().insert(key, state);
+                    if let Some(profile) = workspace.profiles.iter().find(|p| p.id == id)
+                        && profile.config.engine().has_mql_lsp()
+                    {
+                        workspace.refresh_mql_diagnostics(&id, cx);
+                    }
                     cx.notify();
                 })
                 .ok();
@@ -3771,33 +3776,112 @@ impl Workspace {
         true
     }
 
+    /// Re-run live MQL diagnostics on every query tab and raw filter bar of
+    /// `id` (e.g. after sampled collection structure lands in `ColumnCache`).
+    pub(crate) fn refresh_mql_diagnostics(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(profile) = self.profiles.iter().find(|profile| profile.id == id) else {
+            return;
+        };
+        if !profile.config.engine().has_mql_lsp() {
+            return;
+        }
+        let catalog = match &profile.catalog {
+            CatalogState::Loaded(catalog, _) => Some(catalog),
+            _ => None,
+        };
+        let columns = &profile.session.completion_columns;
+        for tab in &profile.session.queries {
+            tab.editor.update(cx, |editor, cx| {
+                let text = editor.text().to_string();
+                let diags = crate::mql::lsp::diagnostics(&text, catalog, Some(columns));
+                crate::mql::lsp::apply_diagnostics(editor, diags);
+                cx.notify();
+            });
+        }
+        for tab in &profile.session.objects {
+            let ObjectBody::Relation { filters, .. } = &tab.body else {
+                continue;
+            };
+            for row in filters.iter().filter(|row| row.raw) {
+                row.value.update(cx, |editor, cx| {
+                    let text = editor.text().to_string();
+                    let diags = crate::mql::lsp::fragment_diagnostics(
+                        &text,
+                        crate::mql::lsp::FragmentKind::Filter,
+                        Some(&tab.name),
+                        catalog,
+                        Some(columns),
+                    );
+                    crate::mql::lsp::apply_diagnostics(editor, diags);
+                    cx.notify();
+                });
+            }
+        }
+    }
+
     pub(crate) fn install_completions(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(profile) = self.profiles.iter_mut().find(|profile| profile.id == id) else {
             return;
         };
         let engine = profile.config.engine();
-        profile.session.completions = match &profile.catalog {
-            CatalogState::Loaded(catalog, _) => Some(Rc::new(SchemaCompletions::new(
+        let has_mql_lsp = engine.has_mql_lsp();
+        let catalog_arc = match &profile.catalog {
+            CatalogState::Loaded(catalog, _) => Some(Arc::new(catalog.clone())),
+            _ => None,
+        };
+        profile.session.completions = catalog_arc.as_ref().map(|catalog| {
+            Rc::new(SchemaCompletions::new(
                 engine,
-                Arc::new(catalog.clone()),
+                catalog.clone(),
                 profile.session.completion_columns.clone(),
                 self.settings.qualify_completions,
                 self.settings.alias_completions,
                 cx.weak_entity(),
-            ))),
-            _ => None,
-        };
+            ))
+        });
         let session = &profile.session;
+        let columns = session.completion_columns.clone();
         let provider = session
             .completions
             .clone()
             .map(|provider| provider as Rc<dyn CompletionProvider>);
 
+        let (mql_hover, mql_actions) = if has_mql_lsp {
+            (
+                Some(Rc::new(crate::mql::lsp::MongoHoverProvider::new(
+                    catalog_arc.clone(),
+                    columns.clone(),
+                    None,
+                ))
+                    as Rc<dyn gpui_component::input::HoverProvider>),
+                vec![Rc::new(crate::mql::lsp::MongoCodeActionProvider::new(
+                    catalog_arc.clone(),
+                    columns.clone(),
+                ))
+                    as Rc<dyn gpui_component::input::CodeActionProvider>],
+            )
+        } else {
+            (None, Vec::new())
+        };
+
         // Every buffer, not just the one in front: a tab switch must not be a
         // moment where completion quietly stops working.
         for tab in &session.queries {
-            tab.editor.update(cx, |editor, _| {
+            tab.editor.update(cx, |editor, cx| {
                 editor.lsp_mut().completion_provider = provider.clone();
+                if has_mql_lsp {
+                    editor.lsp_mut().hover_provider = mql_hover.clone();
+                    editor.lsp_mut().code_action_providers = mql_actions.clone();
+                    let text = editor.text().to_string();
+                    let diags =
+                        crate::mql::lsp::diagnostics(&text, catalog_arc.as_deref(), Some(&columns));
+                    crate::mql::lsp::apply_diagnostics(editor, diags);
+                    cx.notify();
+                } else {
+                    editor.lsp_mut().hover_provider = None;
+                    editor.lsp_mut().code_action_providers.clear();
+                    crate::mql::lsp::apply_diagnostics(editor, Vec::new());
+                }
             });
         }
         // And every raw filter bar, which completes from the same catalog.
@@ -3806,9 +3890,32 @@ impl Workspace {
                 continue;
             };
             let completions = session.filter_completions(engine, &tab.schema, &tab.name);
+            let filter_hover = has_mql_lsp.then(|| {
+                Rc::new(crate::mql::lsp::MongoHoverProvider::new(
+                    catalog_arc.clone(),
+                    columns.clone(),
+                    Some((tab.schema.clone(), tab.name.clone())),
+                )) as Rc<dyn gpui_component::input::HoverProvider>
+            });
             for row in filters.iter().filter(|row| row.raw) {
-                row.value.update(cx, |editor, _| {
+                row.value.update(cx, |editor, cx| {
                     editor.lsp_mut().completion_provider = completions.clone();
+                    if has_mql_lsp {
+                        editor.lsp_mut().hover_provider = filter_hover.clone();
+                        let text = editor.text().to_string();
+                        let diags = crate::mql::lsp::fragment_diagnostics(
+                            &text,
+                            crate::mql::lsp::FragmentKind::Filter,
+                            Some(&tab.name),
+                            catalog_arc.as_deref(),
+                            Some(&columns),
+                        );
+                        crate::mql::lsp::apply_diagnostics(editor, diags);
+                        cx.notify();
+                    } else {
+                        editor.lsp_mut().hover_provider = None;
+                        crate::mql::lsp::apply_diagnostics(editor, Vec::new());
+                    }
                 });
             }
         }

@@ -339,11 +339,14 @@ pub(crate) fn filter_row(
         shape_value(&mut state, engine, raw, operator, completions, window, cx);
         state
     });
-    cx.subscribe(&input, move |workspace, input, event: &InputEvent, cx| {
-        if matches!(event, InputEvent::PressEnter { .. }) {
-            workspace.submit_filter(id, &input, cx);
-        }
-    })
+    cx.subscribe(
+        &input,
+        move |workspace, input, event: &InputEvent, cx| match event {
+            InputEvent::PressEnter { .. } => workspace.submit_filter(id, &input, cx),
+            InputEvent::Change => workspace.filter_bar_changed(id, &input, cx),
+            _ => {}
+        },
+    )
     .detach();
     FilterRow {
         column: bar.column,

@@ -99,6 +99,9 @@ pub(crate) fn code_highlights(
         (Syntax::Sql, Code::Expression) => ("SELECT ", ""),
         _ => ("", ""),
     };
+    if syntax == Syntax::Mongo {
+        crate::mql::highlight::register();
+    }
     let wrapped = format!("{prefix}{text}{suffix}");
     let grammar = syntax.highlighter();
     HIGHLIGHTERS

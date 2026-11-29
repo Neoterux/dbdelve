@@ -199,9 +199,43 @@ impl Workspace {
             OpenedObject::Relation {
                 filter, filters, ..
             } => {
-                let filters = filters
+                let filters: Vec<FilterRow> = filters
                     .into_iter()
-                    .map(|bar| filter_row(engine, id, bar, completions.clone(), window, cx))
+                    .map(|bar| {
+                        let row = filter_row(engine, id, bar, completions.clone(), window, cx);
+                        if row.raw && engine.has_mql_lsp() {
+                            let catalog =
+                                self.profile().and_then(|profile| match &profile.catalog {
+                                    CatalogState::Loaded(catalog, _) => {
+                                        Some(Arc::new(catalog.clone()))
+                                    }
+                                    _ => None,
+                                });
+                            let columns = self
+                                .profile()
+                                .map(|profile| profile.session.completion_columns.clone())
+                                .unwrap_or_default();
+                            let hover = Rc::new(crate::mql::lsp::MongoHoverProvider::new(
+                                catalog.clone(),
+                                columns.clone(),
+                                Some((schema.clone(), name.clone())),
+                            ));
+                            row.value.update(cx, |editor, cx| {
+                                editor.lsp_mut().hover_provider = Some(hover);
+                                let text = editor.text().to_string();
+                                let diags = crate::mql::lsp::fragment_diagnostics(
+                                    &text,
+                                    crate::mql::lsp::FragmentKind::Filter,
+                                    Some(&name),
+                                    catalog.as_deref(),
+                                    Some(&columns),
+                                );
+                                crate::mql::lsp::apply_diagnostics(editor, diags);
+                                cx.notify();
+                            });
+                        }
+                        row
+                    })
                     .collect();
                 ObjectBody::Relation {
                     structure: StructureState::Loading,

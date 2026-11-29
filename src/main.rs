@@ -250,6 +250,7 @@ fn main() {
                 )
                 .expect("bundled fonts must be loadable");
             gpui_component::init(cx);
+            mql::highlight::register_editing(cx);
             // The defaults stand in until `Workspace::new` has read the file; the
             // theme is applied through them, and `apply_to_components` reads the
             // global rather than naming a family itself.

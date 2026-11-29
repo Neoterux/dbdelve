@@ -50,6 +50,7 @@ fn launch_with<'a>(
             )
             .expect("bundled fonts must be loadable");
         gpui_component::init(cx);
+        crate::mql::highlight::register_editing(cx);
         cx.set_global(Fonts::default());
         theme::user::reload();
         let theme = theme::starting_theme(theme::Appearance::of_system(cx.window_appearance()));

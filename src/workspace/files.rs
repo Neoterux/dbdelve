@@ -942,14 +942,35 @@ impl Workspace {
         Ok(())
     }
 
-    /// Mark tab `id` of `profile_id` dirty or clean as its editor now reads.
+    /// Mark tab `id` of `profile_id` dirty or clean as its editor now reads,
+    /// and update live MQL diagnostics when the profile speaks MQL.
     pub(crate) fn buffer_changed(&mut self, profile_id: &str, id: u64, cx: &mut Context<Self>) {
-        let changed = self
+        let Some(profile) = self
             .profiles
             .iter_mut()
             .find(|profile| profile.id == profile_id)
-            .and_then(|profile| profile.session.query_tab_mut(id))
-            .is_some_and(|tab| tab.refresh_dirty(cx));
+        else {
+            return;
+        };
+        let has_mql_lsp = profile.config.engine().has_mql_lsp();
+        let catalog = match &profile.catalog {
+            CatalogState::Loaded(catalog, _) => Some(catalog.clone()),
+            _ => None,
+        };
+        let columns = profile.session.completion_columns.clone();
+        let mut changed = false;
+        if let Some(tab) = profile.session.query_tab_mut(id) {
+            changed = tab.refresh_dirty(cx);
+            if has_mql_lsp {
+                tab.editor.update(cx, |editor, cx| {
+                    let text = editor.text().to_string();
+                    let diags =
+                        crate::mql::lsp::diagnostics(&text, catalog.as_ref(), Some(&columns));
+                    crate::mql::lsp::apply_diagnostics(editor, diags);
+                    cx.notify();
+                });
+            }
+        }
         if changed {
             // What a quit writes for the tab (`StoredQueryTab::saved_hash`).
             self.profiles_unsaved = true;

@@ -2318,10 +2318,27 @@ impl Session {
     /// for `syntax`, once an edit has moved the profile to an engine written in
     /// another language.
     pub(crate) fn set_syntax(&self, syntax: Syntax, window: &mut Window, cx: &mut App) {
+        let mql_lsp = syntax == Syntax::Mongo;
         for tab in &self.queries {
             tab.editor.update(cx, |editor, cx| {
                 editor.set_highlighter(syntax.highlighter(), cx);
                 editor.set_placeholder(syntax.placeholder(), window, cx);
+                if mql_lsp {
+                    let columns = self.completion_columns.clone();
+                    editor.lsp_mut().hover_provider = Some(Rc::new(
+                        crate::mql::lsp::MongoHoverProvider::new(None, columns.clone(), None),
+                    ));
+                    editor.lsp_mut().code_action_providers = vec![Rc::new(
+                        crate::mql::lsp::MongoCodeActionProvider::new(None, columns.clone()),
+                    )];
+                    let text = editor.text().to_string();
+                    let diags = crate::mql::lsp::diagnostics(&text, None, Some(&columns));
+                    crate::mql::lsp::apply_diagnostics(editor, diags);
+                } else {
+                    editor.lsp_mut().hover_provider = None;
+                    editor.lsp_mut().code_action_providers.clear();
+                    crate::mql::lsp::apply_diagnostics(editor, Vec::new());
+                }
             });
         }
         for tab in &self.objects {
@@ -4192,11 +4209,24 @@ impl QueryTab {
     ) -> Self {
         let dirty = is_dirty(file.as_ref(), &text);
         let editor = cx.new(|cx| {
-            EditorState::new(window, cx)
+            let mut state = EditorState::new(window, cx)
                 .language(engine.syntax().highlighter())
                 .soft_wrap(false)
                 .placeholder(engine.syntax().placeholder())
-                .default_value(text)
+                .default_value(text);
+            if engine.has_mql_lsp() {
+                let columns = completion::ColumnCache::default();
+                state.lsp_mut().hover_provider = Some(Rc::new(
+                    crate::mql::lsp::MongoHoverProvider::new(None, columns.clone(), None),
+                ));
+                state.lsp_mut().code_action_providers = vec![Rc::new(
+                    crate::mql::lsp::MongoCodeActionProvider::new(None, columns.clone()),
+                )];
+                let source = state.text().to_string();
+                let diags = crate::mql::lsp::diagnostics(&source, None, Some(&columns));
+                crate::mql::lsp::apply_diagnostics(&mut state, diags);
+            }
+            state
         });
         cx.subscribe(&editor, {
             let profile_id = profile_id.to_string();

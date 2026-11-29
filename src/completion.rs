@@ -38,7 +38,7 @@ use crate::{
         Syntax,
     },
     fuzzy::{Fuzzy, Query},
-    mql::{self, Completing},
+    mql::lsp::{self as mql_lsp, DocEntry, MethodDoc, MongoContext},
     redis_cmd, sql,
 };
 
@@ -72,11 +72,14 @@ pub enum ColumnState {
     Failed(u8),
 }
 
-/// What a describe told completion about one relation: its columns, and the
-/// foreign keys a `JOIN` onto it or from it would follow.
+/// What a describe told completion about one relation: its columns, their
+/// sampled or declared types, its indexes, and the foreign keys a `JOIN` onto
+/// it or from it would follow.
 #[derive(Clone, Debug, Default)]
 pub struct Described {
     pub columns: Vec<String>,
+    pub column_types: Vec<(String, String)>,
+    pub indexes: Vec<(String, String)>,
     pub foreign_keys: Vec<ForeignKey>,
     /// Empty when the describe did not ask who points back, which it only
     /// does while joins are being suggested.
@@ -90,6 +93,16 @@ impl From<&Structure> for Described {
                 .columns
                 .iter()
                 .map(|column| column.name.clone())
+                .collect(),
+            column_types: structure
+                .columns
+                .iter()
+                .map(|column| (column.name.clone(), column.data_type.clone()))
+                .collect(),
+            indexes: structure
+                .indexes
+                .iter()
+                .map(|index| (index.name.clone(), index.definition.clone()))
                 .collect(),
             foreign_keys: structure.foreign_keys.clone(),
             referenced_by: structure.referenced_by.clone(),
@@ -207,6 +220,10 @@ struct Candidate {
     /// The condition that joins it to a relation the statement already
     /// holds, spelled with that alias.
     on: Option<String>,
+    /// Optional Markdown documentation (used by MQL LSP completions).
+    doc: Option<String>,
+    /// Optional text written into the buffer when accepting differs from `label`.
+    insert: Option<String>,
 }
 
 impl Candidate {
@@ -219,7 +236,19 @@ impl Candidate {
             builtin: None,
             alias: None,
             on: None,
+            doc: None,
+            insert: None,
         }
+    }
+
+    fn with_doc(mut self, doc: String) -> Self {
+        self.doc = Some(doc);
+        self
+    }
+
+    fn with_insert(mut self, insert: String) -> Self {
+        self.insert = Some(insert);
+        self
     }
 
     fn qualified(self, qualified: bool) -> Self {
@@ -244,6 +273,9 @@ impl Candidate {
     /// A function is written up to its open parenthesis, ready for the first
     /// argument, and closed as well when it takes none.
     fn written(&self, engine: Engine) -> String {
+        if let Some(insert) = &self.insert {
+            return insert.clone();
+        }
         if let Some(builtin) = self.builtin {
             return match (builtin.kind, builtin.args) {
                 (BuiltinKind::Value, _) => builtin.name.to_string(),
@@ -281,6 +313,12 @@ impl Candidate {
     /// its highlighter colours `with` in `timestamp with time zone` as a
     /// keyword.
     fn documentation(&self) -> Option<Documentation> {
+        if let Some(doc) = &self.doc {
+            return Some(Documentation::MarkupContent(MarkupContent {
+                kind: MarkupKind::Markdown,
+                value: doc.clone(),
+            }));
+        }
         let builtin = self.builtin?;
         let signature = match builtin.kind {
             BuiltinKind::Value => format!("{} → {}", builtin.name, builtin.returns),
@@ -761,9 +799,95 @@ impl SchemaCompletions {
         candidates
     }
 
-    /// [`Self::candidates`] for a MongoDB buffer: what `mql::completing` says
-    /// the word is, from the catalog and the field names sampled for the
-    /// collection's structure.
+    /// Fields for a MongoDB collection, showing the sampled BSON type in
+    /// `detail` when known (falling back to the collection name).
+    fn mongo_fields(
+        &self,
+        collection: Option<&str>,
+        scope: Option<&(String, String)>,
+        wanted: &mut Wanted,
+    ) -> Vec<Candidate> {
+        let mut keys = Vec::new();
+        if let Some(scope) = scope {
+            let listed = self.catalog.schemas.iter().any(|listed| {
+                listed.name == scope.0 && listed.relations.iter().any(|named| named.name == scope.1)
+            });
+            if listed {
+                keys.push(scope.clone());
+            }
+        } else if let Some(collection) = collection {
+            for schema in &self.catalog.schemas {
+                for named in schema
+                    .relations
+                    .iter()
+                    .filter(|named| named.name.eq_ignore_ascii_case(collection))
+                {
+                    keys.push((schema.name.clone(), named.name.clone()));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for key in keys {
+            let relation = key.1.clone();
+            if let Some(fields) = self.described(key, wanted, |described| {
+                described
+                    .columns
+                    .iter()
+                    .map(|column| {
+                        let detail = described
+                            .column_types
+                            .iter()
+                            .find(|(name, _)| name == column)
+                            .map(|(_, ty)| ty.clone())
+                            .filter(|ty| !ty.is_empty())
+                            .unwrap_or_else(|| relation.clone());
+                        Candidate::new(column, Some(detail), CompletionItemKind::FIELD)
+                    })
+                    .collect::<Vec<_>>()
+            }) {
+                out.extend(fields);
+            }
+        }
+        out
+    }
+
+    /// Loaded index `(name, definition)` pairs for a MongoDB collection.
+    fn mongo_indexes(
+        &self,
+        collection: Option<&str>,
+        scope: Option<&(String, String)>,
+        wanted: &mut Wanted,
+    ) -> Vec<(String, String)> {
+        let mut keys = Vec::new();
+        if let Some(scope) = scope {
+            keys.push(scope.clone());
+        } else if let Some(collection) = collection {
+            for schema in &self.catalog.schemas {
+                for named in schema
+                    .relations
+                    .iter()
+                    .filter(|named| named.name.eq_ignore_ascii_case(collection))
+                {
+                    keys.push((schema.name.clone(), named.name.clone()));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for key in keys {
+            if let Some(indexes) =
+                self.described(key, wanted, |described| described.indexes.clone())
+            {
+                out.extend(indexes);
+            }
+        }
+        out
+    }
+
+    /// [`Self::candidates`] for a MongoDB buffer: dispatches on
+    /// `mql::lsp::completion_context` so methods, query operators, pipeline
+    /// stages, update operators, sort/projection keys & values, `.hint()`
+    /// indexes, `.collation()` options, `$type` BSON types, and BSON
+    /// constructors are offered in their exact contexts with docs.
     fn mongo_candidates(
         &self,
         text: &str,
@@ -771,35 +895,199 @@ impl SchemaCompletions {
         scope: Option<&(String, String)>,
         wanted: &mut Wanted,
     ) -> Vec<Candidate> {
-        fn methods(names: impl Iterator<Item = &'static str>) -> Vec<Candidate> {
-            names
-                .map(|name| Candidate::new(name, None, CompletionItemKind::METHOD))
+        fn methods(entries: &[MethodDoc]) -> Vec<Candidate> {
+            entries
+                .iter()
+                .map(|m| {
+                    Candidate::new(
+                        m.name,
+                        Some(m.signature.to_string()),
+                        CompletionItemKind::METHOD,
+                    )
+                    .with_doc(m.markdown())
+                })
                 .collect()
         }
-        match mql::completing(text, word.start) {
-            None => Vec::new(),
+        fn docs(entries: &[DocEntry], kind: CompletionItemKind) -> Vec<Candidate> {
+            entries
+                .iter()
+                .map(|entry| {
+                    Candidate::new(entry.name, Some(entry.category.to_string()), kind)
+                        .with_doc(entry.markdown())
+                })
+                .collect()
+        }
+
+        let Some(context) = mql_lsp::completion_context(text, word.start) else {
+            return Vec::new();
+        };
+        match context {
             // `db.` already names the database a collection is in.
-            Some(Completing::Database) => {
+            MongoContext::Database => {
                 let mut candidates = self.all_relations(false);
-                candidates.extend(methods(mql::DbMethod::ALL.iter().map(|m| m.name())));
+                candidates.extend(methods(mql_lsp::DB_METHODS));
                 candidates
             }
-            Some(Completing::Collection) => methods(mql::Method::ALL.iter().map(|m| m.name())),
-            Some(Completing::Cursor) => methods(mql::CursorMethod::ALL.iter().map(|m| m.name())),
-            // As in SQL, nothing typed is not a question.
-            Some(Completing::Document { .. }) if word.is_empty() => Vec::new(),
-            Some(Completing::Document { collection }) => {
-                let mut candidates = match scope {
-                    Some(scope) => self.columns_in(scope, wanted),
-                    None => collection
-                        .map(|collection| self.columns_of(&collection, wanted))
-                        .unwrap_or_default(),
-                };
-                candidates.extend(
-                    mql::OPERATORS.iter().map(|operator| {
-                        Candidate::new(*operator, None, CompletionItemKind::OPERATOR)
-                    }),
-                );
+            MongoContext::Collection { .. } => methods(mql_lsp::COLLECTION_METHODS),
+            MongoContext::Cursor { .. } => methods(mql_lsp::CURSOR_METHODS),
+            MongoContext::SortValue => vec![
+                Candidate::new(
+                    "1",
+                    Some("ascending".to_string()),
+                    CompletionItemKind::ENUM_MEMBER,
+                ),
+                Candidate::new(
+                    "-1",
+                    Some("descending".to_string()),
+                    CompletionItemKind::ENUM_MEMBER,
+                ),
+            ],
+            MongoContext::ProjectionValue => vec![
+                Candidate::new(
+                    "1",
+                    Some("include".to_string()),
+                    CompletionItemKind::ENUM_MEMBER,
+                ),
+                Candidate::new(
+                    "0",
+                    Some("exclude".to_string()),
+                    CompletionItemKind::ENUM_MEMBER,
+                ),
+            ],
+            MongoContext::Hint { collection, quoted } => {
+                let indexes = self.mongo_indexes(collection.as_deref(), scope, wanted);
+                let mut out = Vec::new();
+                for (name, def) in indexes {
+                    let cand = Candidate::new(
+                        name.clone(),
+                        Some(def.clone()),
+                        CompletionItemKind::REFERENCE,
+                    );
+                    let cand = match quoted {
+                        Some(_) => cand,
+                        None => cand.with_insert(format!("\"{name}\"")),
+                    };
+                    out.push(cand);
+                    if quoted.is_none()
+                        && let Some(key_doc) = def.split_whitespace().next()
+                        && key_doc.starts_with('{')
+                        && key_doc.ends_with('}')
+                    {
+                        out.push(Candidate::new(
+                            key_doc.to_string(),
+                            Some(format!("index {name}")),
+                            CompletionItemKind::STRUCT,
+                        ));
+                    }
+                }
+                out
+            }
+            MongoContext::BsonTypeValue { quoted } => mql_lsp::BSON_TYPES
+                .iter()
+                .map(|ty| {
+                    let cand = Candidate::new(
+                        ty.name,
+                        Some(ty.category.to_string()),
+                        CompletionItemKind::TYPE_PARAMETER,
+                    )
+                    .with_doc(ty.markdown());
+                    match quoted {
+                        Some(_) => cand,
+                        None => cand.with_insert(format!("\"{}\"", ty.name)),
+                    }
+                })
+                .collect(),
+            // As in SQL, nothing typed in a key/value position is not a question.
+            _ if word.is_empty() => Vec::new(),
+            MongoContext::FilterKey { collection, .. } => {
+                let mut candidates = self.mongo_fields(collection.as_deref(), scope, wanted);
+                candidates.extend(docs(mql_lsp::QUERY_OPERATORS, CompletionItemKind::OPERATOR));
+                candidates
+            }
+            MongoContext::OperatorKey { collection, .. } => {
+                let mut candidates = docs(mql_lsp::QUERY_OPERATORS, CompletionItemKind::OPERATOR);
+                candidates.extend(self.mongo_fields(collection.as_deref(), scope, wanted));
+                candidates
+            }
+            MongoContext::PipelineStage { .. } => {
+                docs(mql_lsp::PIPELINE_STAGES, CompletionItemKind::KEYWORD)
+            }
+            MongoContext::AggregationExpr { collection, .. } => {
+                let mut candidates = docs(mql_lsp::AGG_EXPRESSIONS, CompletionItemKind::OPERATOR);
+                for op in mql_lsp::QUERY_OPERATORS {
+                    if !candidates.iter().any(|c| c.label == op.name) {
+                        candidates.push(
+                            Candidate::new(
+                                op.name,
+                                Some(op.category.to_string()),
+                                CompletionItemKind::OPERATOR,
+                            )
+                            .with_doc(op.markdown()),
+                        );
+                    }
+                }
+                candidates.extend(self.mongo_fields(collection.as_deref(), scope, wanted));
+                candidates
+            }
+            MongoContext::UpdateOperator { .. } => {
+                docs(mql_lsp::UPDATE_OPERATORS, CompletionItemKind::OPERATOR)
+            }
+            MongoContext::SortKey { collection, .. } => {
+                let mut candidates = self.mongo_fields(collection.as_deref(), scope, wanted);
+                for op in ["$natural", "$meta"] {
+                    if let Some(doc) = mql_lsp::lookup_operator(op) {
+                        candidates.push(
+                            Candidate::new(
+                                doc.name,
+                                Some(doc.category.to_string()),
+                                CompletionItemKind::OPERATOR,
+                            )
+                            .with_doc(doc.markdown()),
+                        );
+                    }
+                }
+                candidates
+            }
+            MongoContext::ProjectionKey { collection, .. } => {
+                self.mongo_fields(collection.as_deref(), scope, wanted)
+            }
+            MongoContext::CollationKey { .. } => {
+                docs(mql_lsp::COLLATION_OPTIONS, CompletionItemKind::PROPERTY)
+            }
+            MongoContext::Value { .. } => {
+                let mut candidates: Vec<Candidate> = mql_lsp::BSON_CONSTRUCTORS
+                    .iter()
+                    .map(|ctor| {
+                        let insert = match ctor.name {
+                            "ObjectId" | "ISODate" | "NumberDecimal" | "Decimal128" | "UUID"
+                            | "RegExp" | "Code" => format!("{}(\"\")", ctor.name),
+                            "MinKey" | "MaxKey" => format!("{}()", ctor.name),
+                            _ => format!("{}()", ctor.name),
+                        };
+                        Candidate::new(
+                            ctor.name,
+                            Some(ctor.signature.to_string()),
+                            CompletionItemKind::CONSTRUCTOR,
+                        )
+                        .with_doc(ctor.markdown())
+                        .with_insert(insert)
+                    })
+                    .collect();
+                candidates.push(Candidate::new(
+                    "true",
+                    Some("boolean".to_string()),
+                    CompletionItemKind::VALUE,
+                ));
+                candidates.push(Candidate::new(
+                    "false",
+                    Some("boolean".to_string()),
+                    CompletionItemKind::VALUE,
+                ));
+                candidates.push(Candidate::new(
+                    "null",
+                    Some("null".to_string()),
+                    CompletionItemKind::CONSTANT,
+                ));
                 candidates
             }
         }
@@ -842,6 +1130,16 @@ impl SchemaCompletions {
                 return (ranked, wanted);
             }
             Syntax::Mongo => {
+                // Allow typing `-` to filter and replace into `-1` in sort value position.
+                let word = if word.is_empty()
+                    && offset > 0
+                    && sql.as_bytes()[offset - 1] == b'-'
+                    && mql_lsp::completion_context(sql, offset - 1) == Some(MongoContext::SortValue)
+                {
+                    (offset - 1)..offset
+                } else {
+                    word
+                };
                 let candidates = self.mongo_candidates(sql, word.clone(), scope, &mut wanted);
                 let ranked = rank(candidates, &sql[word.clone()], &mut self.fuzzy.borrow_mut())
                     .into_iter()
@@ -2325,6 +2623,131 @@ mod tests {
         assert!(mongo_labels("db.runCommand({ $or| })").contains(&"$or".to_string()));
     }
 
+    fn mongo_rich() -> SchemaCompletions {
+        let mut held = HashMap::new();
+        held.insert(
+            ("shop".to_string(), "users".to_string()),
+            ColumnState::Loaded(Described {
+                columns: vec![
+                    "_id".into(),
+                    "name".into(),
+                    "email".into(),
+                    "age".into(),
+                    "createdAt".into(),
+                ],
+                column_types: vec![
+                    ("_id".into(), "objectId".into()),
+                    ("name".into(), "string".into()),
+                    ("email".into(), "string".into()),
+                    ("age".into(), "int32".into()),
+                    ("createdAt".into(), "date".into()),
+                ],
+                indexes: vec![
+                    ("_id_".into(), "{\"_id\":1}".into()),
+                    ("email_1".into(), "{\"email\":1} unique".into()),
+                ],
+                ..Described::default()
+            }),
+        );
+        SchemaCompletions {
+            engine: Engine::MongoDb,
+            catalog: Arc::new(Catalog {
+                schemas: vec![Schema {
+                    name: "shop".to_string(),
+                    relations: vec![relation("users"), relation("orders")],
+                    routines: Vec::new(),
+                    sequences: Vec::new(),
+                }],
+                database: None,
+                ..Default::default()
+            }),
+            columns: Rc::new(RefCell::new(held)),
+            qualify: false,
+            alias: false,
+            workspace: None,
+            fuzzy: RefCell::new(Fuzzy::new()),
+        }
+    }
+
+    #[test]
+    fn mongo_rich_context_aware_completions() {
+        let completions = mongo_rich();
+        let items_at = |text: &str| {
+            let offset = text.find('|').unwrap();
+            let text = text.replace('|', "");
+            completions.items(&text, offset).0
+        };
+        let labels_at = |text: &str| -> Vec<String> {
+            items_at(text).into_iter().map(|(_, c)| c.label).collect()
+        };
+
+        // Quoted keys inside filter document work for both fields and $ operators
+        assert!(labels_at(r#"db.users.find({ "$g|"#).contains(&"$gt".to_string()));
+        let field_items = items_at(r#"db.users.find({ "em|"#);
+        let email = field_items
+            .iter()
+            .find(|(_, c)| c.label == "email")
+            .expect("email offered inside quoted key");
+        assert_eq!(email.1.detail.as_deref(), Some("string"));
+
+        // Pipeline stages vs update operators
+        let stages = labels_at("db.users.aggregate([{ $g| }])");
+        assert!(stages.contains(&"$group".to_string()), "{stages:?}");
+        assert!(!stages.contains(&"$gte".to_string()), "{stages:?}");
+
+        let updates = labels_at("db.users.updateOne({}, { $i| })");
+        assert!(updates.contains(&"$inc".to_string()), "{updates:?}");
+        assert!(!updates.contains(&"$in".to_string()), "{updates:?}");
+
+        // Sort keys and sort values (1 / -1)
+        assert!(labels_at("db.users.find({}).sort({ cr| })").contains(&"createdAt".to_string()));
+        assert_eq!(
+            labels_at("db.users.find({}).sort({ age: | })"),
+            vec!["1", "-1"]
+        );
+        let neg = items_at("db.users.find({}).sort({ age: -| })");
+        assert_eq!(neg.len(), 1);
+        assert_eq!(neg[0].1.label, "-1");
+        assert_eq!(neg[0].0.len(), 1);
+
+        // Projection keys and values (1 / 0)
+        assert!(labels_at("db.users.find({}, { em| })").contains(&"email".to_string()));
+        assert_eq!(labels_at("db.users.find({}, { email: | })"), vec!["1", "0"]);
+        assert_eq!(
+            labels_at("db.users.find({}).projection({ email: | })"),
+            vec!["1", "0"]
+        );
+
+        // .hint() index completion (unquoted inserts quotes, quoted inserts bare name)
+        let hints = items_at("db.users.find({}).hint(|)");
+        let idx = hints
+            .iter()
+            .find(|(_, c)| c.label == "email_1")
+            .expect("email_1 index offered");
+        assert_eq!(idx.1.written(Engine::MongoDb), "\"email_1\"");
+        let quoted_hints = items_at("db.users.find({}).hint(\"em|)");
+        assert_eq!(quoted_hints[0].1.written(Engine::MongoDb), "email_1");
+
+        // .collation() option keys
+        assert!(labels_at("db.users.find({}).collation({ loc| })").contains(&"locale".to_string()));
+
+        // $type BSON type names
+        let types = items_at("db.users.find({ age: { $type: | } })");
+        let oid_ty = types
+            .iter()
+            .find(|(_, c)| c.label == "objectId")
+            .expect("objectId type offered");
+        assert_eq!(oid_ty.1.written(Engine::MongoDb), "\"objectId\"");
+        let quoted_types = items_at("db.users.find({ age: { $type: \"str| } })");
+        assert_eq!(quoted_types[0].1.written(Engine::MongoDb), "string");
+
+        // Value position offers BSON constructors and literals with docs
+        let ctors = items_at("db.users.find({ createdAt: ISO| })");
+        assert_eq!(ctors[0].1.label, "ISODate");
+        assert_eq!(ctors[0].1.written(Engine::MongoDb), "ISODate(\"\")");
+        assert!(ctors[0].1.documentation().is_some());
+    }
+
     fn redis_labels(text: &str) -> Vec<String> {
         let offset = text.find('|').expect("the test must mark the caret");
         let text = text.replace('|', "");
@@ -2589,6 +3012,7 @@ mod tests {
                         columns: vec!["id".to_string()],
                         foreign_keys,
                         referenced_by,
+                        ..Described::default()
                     }),
                 )
             })

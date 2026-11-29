@@ -277,6 +277,8 @@ impl Workspace {
         input.update(cx, |input, cx| {
             if was_raw {
                 input.set_value("", window, cx);
+                input.lsp_mut().hover_provider = None;
+                crate::mql::lsp::apply_diagnostics(input, Vec::new());
             }
             shape_value(input, engine, false, operator, None, window, cx);
         });
@@ -318,6 +320,7 @@ impl Workspace {
                 cx,
             );
         });
+        self.install_filter_mql_lsp(id, &input, cx);
         self.apply_changed_filter(id, before, cx);
         cx.notify();
     }
@@ -446,9 +449,98 @@ impl Workspace {
             window,
             cx,
         );
+        let input = row.value.clone();
         if let Some(filters) = self.filter_rows_mut(id) {
             filters.push(row);
         }
+        self.install_filter_mql_lsp(id, &input, cx);
+    }
+
+    /// Update live MQL fragment diagnostics when a raw filter bar's text changes.
+    pub(crate) fn filter_bar_changed(
+        &mut self,
+        id: u64,
+        input: &Entity<EditorState>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(profile) = self.profile() else {
+            return;
+        };
+        if !profile.config.engine().has_mql_lsp() {
+            return;
+        }
+        let Some(tab) = profile.session.objects.iter().find(|tab| tab.id == id) else {
+            return;
+        };
+        let is_raw = matches!(
+            &tab.body,
+            ObjectBody::Relation { filters, .. }
+                if filters.iter().any(|row| &row.value == input && row.raw)
+        );
+        if !is_raw {
+            return;
+        }
+        let catalog = match &profile.catalog {
+            CatalogState::Loaded(catalog, _) => Some(catalog),
+            _ => None,
+        };
+        let columns = &profile.session.completion_columns;
+        let name = tab.name.clone();
+        input.update(cx, |editor, cx| {
+            let text = editor.text().to_string();
+            let diags = crate::mql::lsp::fragment_diagnostics(
+                &text,
+                crate::mql::lsp::FragmentKind::Filter,
+                Some(&name),
+                catalog,
+                Some(columns),
+            );
+            crate::mql::lsp::apply_diagnostics(editor, diags);
+            cx.notify();
+        });
+    }
+
+    /// Attach scoped MQL hover provider and initial fragment diagnostics to a
+    /// raw filter bar when the active profile uses the MQL LSP.
+    pub(crate) fn install_filter_mql_lsp(
+        &self,
+        id: u64,
+        input: &Entity<EditorState>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(profile) = self.profile() else {
+            return;
+        };
+        if !profile.config.engine().has_mql_lsp() {
+            return;
+        }
+        let Some(tab) = profile.session.objects.iter().find(|tab| tab.id == id) else {
+            return;
+        };
+        let catalog = match &profile.catalog {
+            CatalogState::Loaded(catalog, _) => Some(Arc::new(catalog.clone())),
+            _ => None,
+        };
+        let columns = profile.session.completion_columns.clone();
+        let hover = Rc::new(crate::mql::lsp::MongoHoverProvider::new(
+            catalog.clone(),
+            columns.clone(),
+            Some((tab.schema.clone(), tab.name.clone())),
+        ));
+        let name = tab.name.clone();
+        input.update(cx, |editor, cx| {
+            editor.lsp_mut().hover_provider = Some(hover);
+            let text = editor.text().to_string();
+            let diags = crate::mql::lsp::fragment_diagnostics(
+                &text,
+                crate::mql::lsp::FragmentKind::Filter,
+                Some(&name),
+                catalog.as_deref(),
+                Some(&columns),
+            );
+            crate::mql::lsp::apply_diagnostics(editor, diags);
+            cx.notify();
+        });
     }
 
     /// What a raw bar on object tab `id` of the active profile completes from.

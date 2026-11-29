@@ -407,7 +407,7 @@ impl Syntax {
     pub fn highlighter(self) -> &'static str {
         match self {
             Self::Sql => "sql",
-            Self::Mongo => "javascript",
+            Self::Mongo => "mql",
             // A shell grammar: it colours the command word and quoted strings,
             // which is what a redis-cli line has.
             Self::Redis => "bash",
@@ -496,6 +496,12 @@ impl Engine {
     /// pickers that make a profile list it by.
     pub fn has_built_in_driver(self) -> bool {
         self.spec().built_in_driver
+    }
+
+    /// Whether this engine speaks MQL and uses DBDelve's in-process MongoDB LSP
+    /// (hover docs, diagnostics, quick fixes, and context-aware completions).
+    pub fn has_mql_lsp(self) -> bool {
+        self.syntax() == Syntax::Mongo
     }
 
     /// Whether a plugin driver may carry this dialect: SQL whose Read-only
@@ -7257,13 +7263,23 @@ mod tests {
     #[test]
     fn every_buffer_is_highlighted_by_a_grammar_the_editor_was_built_with() {
         // An unknown name falls back to plain text without a word, so a
-        // missing gpui-component feature would only show as a grey buffer.
-        use gpui_component::highlighter::Language;
+        // missing gpui-component feature or unregistered grammar would only
+        // show as a grey buffer.
+        use gpui_component::highlighter::LanguageRegistry;
+        crate::mql::highlight::register();
+        let registry = LanguageRegistry::singleton();
         for engine in Engine::ALL {
             let name = engine.syntax().highlighter();
-            assert_ne!(Language::from_str(name), Language::Plain, "{name}");
+            let config = registry
+                .language(name)
+                .unwrap_or_else(|| panic!("grammar `{name}` is not registered"));
+            assert!(
+                config.has_grammar(),
+                "grammar `{name}` registered without a tree-sitter parser"
+            );
         }
         assert_eq!(Engine::MongoDb.syntax(), Syntax::Mongo);
+        assert_eq!(Engine::MongoDb.syntax().highlighter(), "mql");
         assert_eq!(Engine::SqlServer.syntax(), Syntax::Sql);
     }
 
