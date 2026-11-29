@@ -2522,6 +2522,20 @@ pub(crate) enum FragmentKind {
     Hint,
 }
 
+impl FragmentKind {
+    /// Synthetic prefix placing a standalone fragment into its MQL call site
+    /// so completion and hover resolve the exact MongoDB context.
+    pub(crate) fn completion_prefix(self) -> &'static str {
+        match self {
+            Self::Filter => "db.c.find(\n",
+            Self::Projection => "db.c.find({}, ",
+            Self::Sort => "db.c.find({}).sort(",
+            Self::Collation => "db.c.find({}).collation(",
+            Self::Hint => "db.c.find({}).hint(",
+        }
+    }
+}
+
 /// Produce live diagnostics for a full MQL buffer.
 pub(crate) fn diagnostics(
     text: &str,
@@ -3261,8 +3275,11 @@ fn find_described(columns: &ColumnCache, collection: &str) -> Option<Described> 
 pub(crate) struct MongoHoverProvider {
     catalog: Option<Arc<Catalog>>,
     columns: ColumnCache,
-    /// Optional fixed `(schema, collection)` scope for raw filter bars.
+    /// Optional fixed `(schema, collection)` scope for raw filter bars and
+    /// query option fragments.
     scope: Option<(String, String)>,
+    /// Standalone fragment wrapper when hovering outside a full query buffer.
+    fragment: Option<FragmentKind>,
 }
 
 impl MongoHoverProvider {
@@ -3271,10 +3288,26 @@ impl MongoHoverProvider {
         columns: ColumnCache,
         scope: Option<(String, String)>,
     ) -> Self {
+        let fragment = scope.as_ref().map(|_| FragmentKind::Filter);
         Self {
             catalog,
             columns,
             scope,
+            fragment,
+        }
+    }
+
+    pub(crate) fn for_fragment(
+        catalog: Option<Arc<Catalog>>,
+        columns: ColumnCache,
+        scope: Option<(String, String)>,
+        kind: FragmentKind,
+    ) -> Self {
+        Self {
+            catalog,
+            columns,
+            scope,
+            fragment: Some(kind),
         }
     }
 
@@ -3380,8 +3413,8 @@ impl MongoHoverProvider {
     }
 
     fn effective_context(&self, text: &str, at: usize) -> Option<MongoContext> {
-        if self.scope.is_some() {
-            let prefix = "db.c.find(\n";
+        if let Some(kind) = self.fragment {
+            let prefix = kind.completion_prefix();
             let wrapped = format!("{prefix}{text}");
             return completion_context(&wrapped, prefix.len() + at);
         }
@@ -4153,5 +4186,38 @@ mod tests {
         );
         // Normal string value stays suppressed
         assert_eq!(at_end("db.users.find({ status: \"act"), None);
+    }
+
+    #[test]
+    fn hover_for_fragment_docs_projection_fields_and_collation_options() {
+        let catalog = Arc::new(sample_catalog());
+        let cols = sample_columns();
+
+        let proj_hover = MongoHoverProvider::for_fragment(
+            Some(catalog.clone()),
+            cols.clone(),
+            Some(("app".into(), "users".into())),
+            FragmentKind::Projection,
+        );
+        let proj_text = r#"{"email": 1, "_id": 0}"#;
+        let email_pos = proj_text.find("email").unwrap();
+        let (_, proj_doc) = proj_hover
+            .hover_at(proj_text, email_pos + 1)
+            .expect("projection field hover");
+        assert!(proj_doc.contains("email"));
+        assert!(proj_doc.contains("string"));
+
+        let coll_hover = MongoHoverProvider::for_fragment(
+            Some(catalog),
+            cols,
+            Some(("app".into(), "users".into())),
+            FragmentKind::Collation,
+        );
+        let coll_text = r#"{"locale": "en", "strength": 2}"#;
+        let strength_pos = coll_text.find("strength").unwrap();
+        let (_, coll_doc) = coll_hover
+            .hover_at(coll_text, strength_pos + 2)
+            .expect("collation option hover");
+        assert!(coll_doc.contains("strength"));
     }
 }

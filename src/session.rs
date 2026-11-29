@@ -1844,6 +1844,24 @@ impl Session {
         Some(Rc::new(provider))
     }
 
+    pub(crate) fn mql_fragment_completions(
+        &self,
+        engine: Engine,
+        kind: crate::mql::lsp::FragmentKind,
+        schema: &str,
+        relation: &str,
+    ) -> Option<Rc<dyn CompletionProvider>> {
+        if !engine.has_mql_lsp() {
+            return None;
+        }
+        let provider = completion::FilterCompletions::for_mql_fragment(
+            kind,
+            self.completions.clone()?,
+            (schema.to_string(), relation.to_string()),
+        );
+        Some(Rc::new(provider))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         id: String,

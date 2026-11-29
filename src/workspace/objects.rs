@@ -154,6 +154,18 @@ impl Workspace {
         let id = profile.session.next_object_id;
         profile.session.next_object_id += 1;
         let completions = profile.session.filter_completions(engine, &schema, &name);
+        let projection_completions = profile.session.mql_fragment_completions(
+            engine,
+            crate::mql::lsp::FragmentKind::Projection,
+            &schema,
+            &name,
+        );
+        let collation_completions = profile.session.mql_fragment_completions(
+            engine,
+            crate::mql::lsp::FragmentKind::Collation,
+            &schema,
+            &name,
+        );
         // A data tab for the relation has already read this definition, and
         // reading it again is several statements -- on Snowflake, a warehouse
         // woken -- for the same answer. Recorded as asked, so `load_relation`
@@ -238,15 +250,68 @@ impl Workspace {
                     })
                     .collect();
                 let query_options = engine.supports_query_options().then(|| {
-                    crate::mongo_query_bar::MongoQueryBar::new(
+                    let bar = crate::mongo_query_bar::MongoQueryBar::new(
                         engine,
                         id,
                         row_limit,
                         0,
-                        completions.clone(),
+                        projection_completions.clone(),
+                        collation_completions.clone(),
                         window,
                         cx,
-                    )
+                    );
+                    if engine.has_mql_lsp() {
+                        let catalog = self.profile().and_then(|profile| match &profile.catalog {
+                            CatalogState::Loaded(catalog, _) => Some(Arc::new(catalog.clone())),
+                            _ => None,
+                        });
+                        let columns = self
+                            .profile()
+                            .map(|profile| profile.session.completion_columns.clone())
+                            .unwrap_or_default();
+                        let scope = Some((schema.clone(), name.clone()));
+                        let proj_hover =
+                            Rc::new(crate::mql::lsp::MongoHoverProvider::for_fragment(
+                                catalog.clone(),
+                                columns.clone(),
+                                scope.clone(),
+                                crate::mql::lsp::FragmentKind::Projection,
+                            ));
+                        let coll_hover =
+                            Rc::new(crate::mql::lsp::MongoHoverProvider::for_fragment(
+                                catalog.clone(),
+                                columns.clone(),
+                                scope,
+                                crate::mql::lsp::FragmentKind::Collation,
+                            ));
+                        bar.projection.update(cx, |editor, cx| {
+                            editor.lsp_mut().hover_provider = Some(proj_hover);
+                            let text = editor.text().to_string();
+                            let diags = crate::mql::lsp::fragment_diagnostics(
+                                &text,
+                                crate::mql::lsp::FragmentKind::Projection,
+                                Some(&name),
+                                catalog.as_deref(),
+                                Some(&columns),
+                            );
+                            crate::mql::lsp::apply_diagnostics(editor, diags);
+                            cx.notify();
+                        });
+                        bar.collation.update(cx, |editor, cx| {
+                            editor.lsp_mut().hover_provider = Some(coll_hover);
+                            let text = editor.text().to_string();
+                            let diags = crate::mql::lsp::fragment_diagnostics(
+                                &text,
+                                crate::mql::lsp::FragmentKind::Collation,
+                                Some(&name),
+                                catalog.as_deref(),
+                                Some(&columns),
+                            );
+                            crate::mql::lsp::apply_diagnostics(editor, diags);
+                            cx.notify();
+                        });
+                    }
+                    bar
                 });
                 ObjectBody::Relation {
                     structure: StructureState::Loading,
@@ -857,6 +922,44 @@ impl Workspace {
                 limit_input.update(cx, |state, cx| state.set_value(text, window, cx));
             }
         }
+    }
+
+    /// Recompute live MQL diagnostics for a query-options fragment editor
+    /// (projection or collation) on collection tab `id`.
+    pub(crate) fn refresh_query_option_diagnostics(
+        &self,
+        id: u64,
+        input: &Entity<EditorState>,
+        kind: crate::mql::lsp::FragmentKind,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(profile) = self.profile() else {
+            return;
+        };
+        if !profile.config.engine().has_mql_lsp() {
+            return;
+        }
+        let Some(tab) = profile.session.objects.iter().find(|tab| tab.id == id) else {
+            return;
+        };
+        let catalog = match &profile.catalog {
+            CatalogState::Loaded(catalog, _) => Some(catalog),
+            _ => None,
+        };
+        let columns = &profile.session.completion_columns;
+        let name = tab.name.clone();
+        input.update(cx, |editor, cx| {
+            let text = editor.text().to_string();
+            let diags = crate::mql::lsp::fragment_diagnostics(
+                &text,
+                kind,
+                Some(&name),
+                catalog,
+                Some(columns),
+            );
+            crate::mql::lsp::apply_diagnostics(editor, diags);
+            cx.notify();
+        });
     }
 
     /// Validate and apply pending inputs from the Compass query options drawer

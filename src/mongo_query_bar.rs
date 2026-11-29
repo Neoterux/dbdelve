@@ -33,6 +33,7 @@ use crate::{
             FindOptions, collation_presets, contains_js_operator, projection_document,
             projection_entries, projection_fields, quoted_string, raw_document, raw_hint,
         },
+        lsp::FragmentKind,
     },
     session::StructureState,
     sql::SortKey,
@@ -62,12 +63,14 @@ pub(crate) struct MongoQueryBar {
 }
 
 impl MongoQueryBar {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         engine: Engine,
         id: u64,
         limit: Option<usize>,
         offset: usize,
-        completions: Option<Rc<dyn CompletionProvider>>,
+        projection_completions: Option<Rc<dyn CompletionProvider>>,
+        collation_completions: Option<Rc<dyn CompletionProvider>>,
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) -> Self {
@@ -75,7 +78,8 @@ impl MongoQueryBar {
         let projection = new_code_input(
             language,
             r#"{"field": 1, "_id": 0}"#,
-            completions,
+            projection_completions,
+            FragmentKind::Projection,
             id,
             window,
             cx,
@@ -83,7 +87,8 @@ impl MongoQueryBar {
         let collation = new_code_input(
             language,
             r#"{"locale": "en", "strength": 2}"#,
-            None,
+            collation_completions,
+            FragmentKind::Collation,
             id,
             window,
             cx,
@@ -196,6 +201,7 @@ fn new_code_input(
     language: &'static str,
     placeholder: &'static str,
     completions: Option<Rc<dyn CompletionProvider>>,
+    kind: FragmentKind,
     id: u64,
     window: &mut Window,
     cx: &mut Context<Workspace>,
@@ -213,11 +219,14 @@ fn new_code_input(
         state.lsp_mut().completion_provider = completions;
         state
     });
-    cx.subscribe(&editor, move |workspace, _, event: &InputEvent, cx| {
-        if matches!(event, InputEvent::PressEnter { .. }) {
-            workspace.submit_query_options(id, cx);
-        }
-    })
+    cx.subscribe(
+        &editor,
+        move |workspace, entity, event: &InputEvent, cx| match event {
+            InputEvent::PressEnter { .. } => workspace.submit_query_options(id, cx),
+            InputEvent::Change => workspace.refresh_query_option_diagnostics(id, &entity, kind, cx),
+            _ => {}
+        },
+    )
     .detach();
     editor
 }

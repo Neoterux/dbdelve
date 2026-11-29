@@ -3799,7 +3799,12 @@ impl Workspace {
             });
         }
         for tab in &profile.session.objects {
-            let ObjectBody::Relation { filters, .. } = &tab.body else {
+            let ObjectBody::Relation {
+                filters,
+                query_options,
+                ..
+            } = &tab.body
+            else {
                 continue;
             };
             for row in filters.iter().filter(|row| row.raw) {
@@ -3815,6 +3820,25 @@ impl Workspace {
                     crate::mql::lsp::apply_diagnostics(editor, diags);
                     cx.notify();
                 });
+            }
+            if let Some(bar) = query_options {
+                for (entity, kind) in [
+                    (&bar.projection, crate::mql::lsp::FragmentKind::Projection),
+                    (&bar.collation, crate::mql::lsp::FragmentKind::Collation),
+                ] {
+                    entity.update(cx, |editor, cx| {
+                        let text = editor.text().to_string();
+                        let diags = crate::mql::lsp::fragment_diagnostics(
+                            &text,
+                            kind,
+                            Some(&tab.name),
+                            catalog,
+                            Some(columns),
+                        );
+                        crate::mql::lsp::apply_diagnostics(editor, diags);
+                        cx.notify();
+                    });
+                }
             }
         }
     }
@@ -3884,17 +3908,24 @@ impl Workspace {
                 }
             });
         }
-        // And every raw filter bar, which completes from the same catalog.
+        // And every raw filter bar and query-options fragment, which complete
+        // from the same catalog.
         for tab in &session.objects {
-            let ObjectBody::Relation { filters, .. } = &tab.body else {
+            let ObjectBody::Relation {
+                filters,
+                query_options,
+                ..
+            } = &tab.body
+            else {
                 continue;
             };
             let completions = session.filter_completions(engine, &tab.schema, &tab.name);
+            let scope = (tab.schema.clone(), tab.name.clone());
             let filter_hover = has_mql_lsp.then(|| {
                 Rc::new(crate::mql::lsp::MongoHoverProvider::new(
                     catalog_arc.clone(),
                     columns.clone(),
-                    Some((tab.schema.clone(), tab.name.clone())),
+                    Some(scope.clone()),
                 )) as Rc<dyn gpui_component::input::HoverProvider>
             });
             for row in filters.iter().filter(|row| row.raw) {
@@ -3917,6 +3948,42 @@ impl Workspace {
                         crate::mql::lsp::apply_diagnostics(editor, Vec::new());
                     }
                 });
+            }
+            if let Some(bar) = query_options {
+                for (entity, kind) in [
+                    (&bar.projection, crate::mql::lsp::FragmentKind::Projection),
+                    (&bar.collation, crate::mql::lsp::FragmentKind::Collation),
+                ] {
+                    let frag_completions =
+                        session.mql_fragment_completions(engine, kind, &tab.schema, &tab.name);
+                    let frag_hover = has_mql_lsp.then(|| {
+                        Rc::new(crate::mql::lsp::MongoHoverProvider::for_fragment(
+                            catalog_arc.clone(),
+                            columns.clone(),
+                            Some(scope.clone()),
+                            kind,
+                        )) as Rc<dyn gpui_component::input::HoverProvider>
+                    });
+                    entity.update(cx, |editor, cx| {
+                        editor.lsp_mut().completion_provider = frag_completions.clone();
+                        if has_mql_lsp {
+                            editor.lsp_mut().hover_provider = frag_hover.clone();
+                            let text = editor.text().to_string();
+                            let diags = crate::mql::lsp::fragment_diagnostics(
+                                &text,
+                                kind,
+                                Some(&tab.name),
+                                catalog_arc.as_deref(),
+                                Some(&columns),
+                            );
+                            crate::mql::lsp::apply_diagnostics(editor, diags);
+                            cx.notify();
+                        } else {
+                            editor.lsp_mut().hover_provider = None;
+                            crate::mql::lsp::apply_diagnostics(editor, Vec::new());
+                        }
+                    });
+                }
             }
         }
     }

@@ -1334,6 +1334,20 @@ impl FilterCompletions {
         })
     }
 
+    /// Completion source for a standalone MongoDB query-option fragment such as
+    /// projection (`find({}, <here>)`) or collation (`find({}).collation(<here>)`).
+    pub(crate) fn for_mql_fragment(
+        kind: mql_lsp::FragmentKind,
+        schema: Rc<SchemaCompletions>,
+        relation: (String, String),
+    ) -> Self {
+        Self {
+            schema,
+            relation,
+            prefix: kind.completion_prefix(),
+        }
+    }
+
     /// [`SchemaCompletions::items`] for the bar's own text, with the ranges
     /// back in that text.
     fn items(&self, text: &str, offset: usize) -> (Vec<(Range<usize>, Candidate)>, Wanted) {
@@ -3269,5 +3283,35 @@ mod tests {
         let text = "id IN (SELECT id FROM cust";
         let (items, _) = bar.items(text, text.len());
         assert_eq!(items[0].1.written(Engine::Postgres), "customers");
+    }
+
+    #[test]
+    fn mongo_projection_and_collation_fragment_completions() {
+        let schema = Rc::new(mongo_rich());
+        let scope = ("shop".to_string(), "users".to_string());
+
+        let proj = FilterCompletions::for_mql_fragment(
+            mql_lsp::FragmentKind::Projection,
+            schema.clone(),
+            scope.clone(),
+        );
+        let (key_items, _) = proj.items("{ em", "{ em".len());
+        assert!(
+            key_items.iter().any(|(_, c)| c.label == "email"),
+            "expected field completion in projection key: {:?}",
+            key_items.iter().map(|(_, c)| &c.label).collect::<Vec<_>>()
+        );
+        let (val_items, _) = proj.items("{ email: ", "{ email: ".len());
+        let vals: Vec<&str> = val_items.iter().map(|(_, c)| c.label.as_str()).collect();
+        assert!(vals.contains(&"1") && vals.contains(&"0"), "got {vals:?}");
+
+        let coll =
+            FilterCompletions::for_mql_fragment(mql_lsp::FragmentKind::Collation, schema, scope);
+        let (coll_items, _) = coll.items("{ loc", "{ loc".len());
+        assert!(
+            coll_items.iter().any(|(_, c)| c.label == "locale"),
+            "expected collation option completion: {:?}",
+            coll_items.iter().map(|(_, c)| &c.label).collect::<Vec<_>>()
+        );
     }
 }
