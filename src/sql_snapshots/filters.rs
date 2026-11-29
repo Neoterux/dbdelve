@@ -40,7 +40,19 @@ fn every_offered_operator_per_engine() {
                     Operator::IsNull
                     | Operator::IsNotNull
                     | Operator::IsEmpty
-                    | Operator::IsNotEmpty => vec![("empty".into(), String::new())],
+                    | Operator::IsNotEmpty
+                    | Operator::Exists
+                    | Operator::NotExists => vec![("empty".into(), String::new())],
+                    Operator::BsonType => vec![
+                        ("string".into(), "string".into()),
+                        ("objectId".into(), "objectId".into()),
+                        ("empty".into(), String::new()),
+                    ],
+                    Operator::ArraySize => vec![
+                        ("size".into(), "3".into()),
+                        ("zero".into(), "0".into()),
+                        ("invalid".into(), "abc".into()),
+                    ],
                     Operator::InList | Operator::NotInList => vec![
                         ("list".into(), "a, it's, , b".into()),
                         ("blank list".into(), "  ".into()),

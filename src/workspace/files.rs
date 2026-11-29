@@ -1058,14 +1058,26 @@ impl Workspace {
     /// A new query tab in front holding `text`, by its id, or `None` when none
     /// could be made. Checked by id because a `new_query` that refuses leaves
     /// the user's own tab in front, and `text` would land over their buffer.
-    fn new_query_holding(
+    pub(crate) fn new_query_holding(
         &mut self,
         text: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<u64> {
+        self.open_query_holding(text, None, window, cx)
+    }
+
+    /// A new query tab in front (optionally bound to another database) holding
+    /// `text`, never touching any existing buffer.
+    pub(crate) fn open_query_holding(
+        &mut self,
+        text: String,
+        binding: Option<crate::session::Binding>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<u64> {
         let id = self.profile()?.session.next_query_id;
-        self.new_query(&NewQuery, window, cx);
+        self.open_query_tab(binding, window, cx);
         let editor = self
             .profile()?
             .session

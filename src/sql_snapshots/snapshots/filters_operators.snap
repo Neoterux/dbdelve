@@ -7277,6 +7277,36 @@ source: src/sql_snapshots.rs
   |db.getCollection("accounts").find({"Name": {"$regex": ""}}).limit(1000)|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
+[mongodb] Name Exists · empty
+  |db.getCollection("accounts").find({"Name": {"$exists": true}}).limit(1000)|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[mongodb] Name NotExists · empty
+  |db.getCollection("accounts").find({"Name": {"$exists": false}}).limit(1000)|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[mongodb] Name BsonType · string
+  |db.getCollection("accounts").find({"Name": {"$type": "string"}}).limit(1000)|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[mongodb] Name BsonType · objectId
+  |db.getCollection("accounts").find({"Name": {"$type": "objectId"}}).limit(1000)|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[mongodb] Name BsonType · empty
+  (none)
+
+[mongodb] Name ArraySize · size
+  |db.getCollection("accounts").find({"Name": {"$size": 3}}).limit(1000)|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[mongodb] Name ArraySize · zero
+  |db.getCollection("accounts").find({"Name": {"$size": 0}}).limit(1000)|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[mongodb] Name ArraySize · invalid
+  (none)
+
 [mongodb] we"ird Equals · plain
   |db.getCollection("accounts").find({"we\\"ird": {"$eq": "ok"}}).limit(1000)|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
@@ -7669,6 +7699,36 @@ source: src/sql_snapshots.rs
 [mongodb] we"ird Regex · empty
   |db.getCollection("accounts").find({"we\\"ird": {"$regex": ""}}).limit(1000)|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[mongodb] we"ird Exists · empty
+  |db.getCollection("accounts").find({"we\\"ird": {"$exists": true}}).limit(1000)|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[mongodb] we"ird NotExists · empty
+  |db.getCollection("accounts").find({"we\\"ird": {"$exists": false}}).limit(1000)|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[mongodb] we"ird BsonType · string
+  |db.getCollection("accounts").find({"we\\"ird": {"$type": "string"}}).limit(1000)|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[mongodb] we"ird BsonType · objectId
+  |db.getCollection("accounts").find({"we\\"ird": {"$type": "objectId"}}).limit(1000)|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[mongodb] we"ird BsonType · empty
+  (none)
+
+[mongodb] we"ird ArraySize · size
+  |db.getCollection("accounts").find({"we\\"ird": {"$size": 3}}).limit(1000)|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[mongodb] we"ird ArraySize · zero
+  |db.getCollection("accounts").find({"we\\"ird": {"$size": 0}}).limit(1000)|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[mongodb] we"ird ArraySize · invalid
+  (none)
 
 [redis] key Equals · plain
   |SCAN 0 MATCH ok COUNT 1000|

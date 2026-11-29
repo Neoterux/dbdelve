@@ -18,6 +18,7 @@ mod grants;
 mod import;
 mod import_rows;
 // Nothing calls it until the MongoDB engine is wired in (phase 1b).
+mod mongo_query_bar;
 #[cfg_attr(not(test), allow(dead_code))]
 mod mql;
 mod palette;
@@ -64,22 +65,25 @@ use gpui_component::{
 };
 
 use actions::{
-    AddFilter, ApplyEdits, CancelQuery, ClearFilter, CloseAllTabs, CloseTab, CollapseAllSchemas,
-    CommandPalette, CommitTransaction, CopyCell, CopyDiagnostics, CopyPlan, CopyResults, CopyRow,
-    CopyRows, CopySelection, CustomRowLimit, CycleMode, DeleteRow, DiscardEdits, Disconnect,
-    EditCell, ExpandAllSchemas, ExplainQuery, FollowForeignKey, FormatQuery, FuzzyOpen, GoToColumn,
+    AddFilter, AddSortField, ApplyEdits, ApplyQueryOptions, CancelQuery, ClearFilter,
+    ClearProjection, CloseAllTabs, CloseTab, CollapseAllSchemas, CommandPalette, CommitTransaction,
+    CopyCell, CopyDiagnostics, CopyGeneratedQuery, CopyPlan, CopyResults, CopyRow, CopyRows,
+    CopySelection, CustomRowLimit, CycleMode, DeleteRow, DiscardEdits, Disconnect, EditCell,
+    ExpandAllSchemas, ExplainQuery, FollowForeignKey, FormatQuery, FuzzyOpen, GoToColumn,
     HideColumn, ImportConnections, ImportRows, ImportRowsFromClipboard, LimitTarget,
     MenuImportRowsFromClipboard, Minimize, MoveTabLeft, MoveTabRight, NewConnection, NewProject,
-    NewQuery, NewRow, NextEdit, NextPage, NextProfile, NextResult, NextTab, OpenLogsFolder,
-    OpenReference, OpenSettings, OpenSqlFiles, PreviousEdit, PreviousPage, PreviousProfile,
-    PreviousResult, PreviousTab, Quit, RefreshConnection, RefreshRelation, RefuseEdit,
-    RemoveFilter, RequestWriteMode, ResetConfirmations, ResetEditorZoom, RollbackTransaction,
-    RunQuery, SaveQuery, SaveQueryAs, SearchEverything, SelectDatabase, SelectTheme, SetDefault,
-    SetDefaultRowLimit, SetEmpty, SetFilterColumn, SetFilterOperator, SetFilterRaw, SetMode,
-    SetNull, SetQueryLimit, SetRowLimit, ShowAllColumns, ShowEditor, ShowMessages, ShowReferences,
-    SortActiveColumn, SortColumn, SubmitConnection, SwitchConnection, ToggleAutoCommit,
-    ToggleComment, ToggleFilterJoin, ToggleNextJoin, TogglePinColumn, ToggleResults, ToggleRowEdit,
-    ToggleRowPanel, ToggleSidebar, ToggleStructure, ZoomEditorIn, ZoomEditorOut,
+    NewQuery, NewRow, NextEdit, NextPage, NextProfile, NextResult, NextTab, OpenGeneratedQuery,
+    OpenLogsFolder, OpenReference, OpenSettings, OpenSqlFiles, PreviousEdit, PreviousPage,
+    PreviousProfile, PreviousResult, PreviousTab, Quit, RefreshConnection, RefreshRelation,
+    RefuseEdit, RemoveFilter, RemoveSortField, RequestWriteMode, ResetConfirmations,
+    ResetEditorZoom, ResetQueryOptions, RollbackTransaction, RunQuery, SaveQuery, SaveQueryAs,
+    SearchEverything, SelectDatabase, SelectTheme, SetDefault, SetDefaultRowLimit, SetEmpty,
+    SetFilterColumn, SetFilterOperator, SetFilterRaw, SetMode, SetNull, SetQueryCollation,
+    SetQueryHint, SetQueryLimit, SetRowLimit, ShowAllColumns, ShowEditor, ShowMessages,
+    ShowReferences, SortActiveColumn, SortColumn, SubmitConnection, SwitchConnection,
+    ToggleAutoCommit, ToggleComment, ToggleFilterJoin, ToggleNextJoin, TogglePinColumn,
+    ToggleProjectionField, ToggleProjectionMode, ToggleQueryOptions, ToggleResults, ToggleRowEdit,
+    ToggleRowPanel, ToggleSidebar, ToggleSortField, ToggleStructure, ZoomEditorIn, ZoomEditorOut,
 };
 use completion::SchemaCompletions;
 use connection_form::{ConnectionForm, default_profile_name};
@@ -90,10 +94,12 @@ use db::{
 };
 use explorer::{ExplorerTarget, ObjectKind, PREVIEW_ROW_LIMIT, tree as build_explorer_tree};
 use export::{FileAs, Format};
+#[cfg(test)]
+use filter::relation_sql;
 use filter::{
     Conjunction, FilterBar, FilterRow, Operator, changed_filter, cycle, derived_filter,
-    filter_bars, filter_row, foreign_key_filter, reference_filter, relation_sql, restored_filter,
-    sort_columns, sort_expression, value_placeholder,
+    filter_bars, filter_row, foreign_key_filter, reference_filter, relation_sql_with_options,
+    restored_filter, sort_columns, sort_expression, value_placeholder,
 };
 use icons::{Icons, icon};
 use palette::{Command, Mode as PaletteMode, Palette, PaletteEvent, Scope, Stroke};

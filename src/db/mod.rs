@@ -1314,6 +1314,13 @@ impl Engine {
         }
     }
 
+    /// Whether a relation tab offers Compass-style query options (projection,
+    /// visual sort builder, index hint, collation, maxTimeMS, skip/limit, and
+    /// inspectable query preview).
+    pub fn supports_query_options(self) -> bool {
+        self.syntax() == Syntax::Mongo
+    }
+
     pub fn qualified(self, schema: &str, name: &str) -> String {
         match self.syntax() {
             Syntax::Sql => self.spec().qualified(schema, name),

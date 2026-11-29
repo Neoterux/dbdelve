@@ -4676,6 +4676,10 @@ pub(crate) enum ObjectBody {
         /// that pages by key writes the key's `ORDER BY` into the first, which
         /// the headers must not show as a sort the user chose.
         sent_from: Option<(String, String)>,
+        /// Compass-style find options (projection, visual sort, hint,
+        /// collation, maxTimeMS, skip/limit, and inspectable preview) on
+        /// engines where `Engine::supports_query_options` is true.
+        query_options: Option<crate::mongo_query_bar::MongoQueryBar>,
     },
     /// A relation's definition, opened only when asked for. It runs no query:
     /// the structure is all it loads.
