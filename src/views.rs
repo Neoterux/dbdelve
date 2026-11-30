@@ -2011,7 +2011,7 @@ fn render_results(
             None => {
                 let main_view = match result_view {
                     ResultViewMode::Document | ResultViewMode::Json if has_rows => {
-                        render_document_results(result_view, results, doc_view, scope, cx)
+                        render_document_results(result_view, results, doc_view, cx)
                     }
                     _ => grid,
                 };

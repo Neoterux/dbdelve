@@ -6,20 +6,24 @@
 
 use std::{
     borrow::Cow,
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     ops::Range,
+    rc::Rc,
+    time::{Duration, Instant},
 };
 
 use gpui::{
     AnyElement, Context, Div, Entity, Focusable, FontWeight, HighlightStyle, InteractiveElement,
-    IntoElement, MouseButton, MouseDownEvent, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, StyledText, div, prelude::FluentBuilder, px,
+    IntoElement, ListAlignment, ListState, MouseButton, MouseDownEvent, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, StyledText, div, list,
+    prelude::FluentBuilder, px,
 };
 use gpui_component::{
     ActiveTheme, RopeExt,
     highlighter::{HighlightTheme, SyntaxHighlighter},
     input::Rope,
+    scroll::Scrollbar,
     table::TableState,
 };
 
@@ -28,7 +32,6 @@ use crate::{
     db::{MISSING, QueryResult, ResultViewMode},
     icons::icon,
     result_grid::{FIELD_DISPLAY_LIMIT, ResultGrid},
-    scroller::{SmoothScrollable, smooth_scoped},
     theme::{Theme, fonts, layout, theme},
     ui::{
         Control, Tone, button, choice_button, group_thousands, icon_button, icon_label_button,
@@ -225,8 +228,31 @@ struct CacheKey {
 
 struct ParsedCache {
     key: CacheKey,
-    docs: Vec<ParsedDocument>,
+    /// Shared with the virtual list's item closure, which outlives the render.
+    docs: Rc<Vec<ParsedDocument>>,
     schema: Vec<FieldSummary>,
+}
+
+/// Pixels rendered beyond the visible area, so scrolling does not pop cards in.
+const LIST_OVERDRAW: f32 = 600.;
+
+/// A card's height before it is first drawn, from its top-level field count,
+/// so the scrollbar thumb is about the right size from the first frame. Each
+/// estimate is replaced by the real height once the card is laid out.
+const CARD_CHROME_HEIGHT: f32 = 48.;
+const CARD_FIELD_HEIGHT: f32 = 22.;
+
+/// Everything that decides the cards' heights. A change in the rows or the
+/// mode resets the list; any other change keeps the scroll position and only
+/// remeasures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LayoutSignature {
+    key: CacheKey,
+    mode: ResultViewMode,
+    show_types: bool,
+    wrap_long_text: bool,
+    default_nested_expanded: bool,
+    generation: u64,
 }
 
 /// Per-tab interactive state for Document View and JSON View.
@@ -249,6 +275,12 @@ pub(crate) struct DocumentViewState {
     /// Row index whose document was just copied, cleared by a one-shot timer.
     pub(crate) copied_doc: Option<usize>,
     cache: RefCell<Option<ParsedCache>>,
+    /// The virtual list of cards: only the visible ones are built and laid
+    /// out, since a page holds up to a thousand documents.
+    list: ListState,
+    layout_signature: Cell<Option<LayoutSignature>>,
+    /// Bumped by every toggle that can change a card's height.
+    layout_generation: u64,
 }
 
 impl Default for DocumentViewState {
@@ -263,6 +295,9 @@ impl Default for DocumentViewState {
             show_schema_strip: false,
             copied_doc: None,
             cache: RefCell::new(None),
+            list: ListState::new(0, ListAlignment::Top, px(LIST_OVERDRAW)),
+            layout_signature: Cell::new(None),
+            layout_generation: 0,
         }
     }
 }
@@ -278,6 +313,7 @@ impl DocumentViewState {
     }
 
     pub fn toggle_field_wrap(&mut self, doc_index: usize, path: String) {
+        self.layout_generation += 1;
         let key = (doc_index, path);
         if !self.unwrapped_fields.remove(&key) {
             self.unwrapped_fields.insert(key);
@@ -285,6 +321,7 @@ impl DocumentViewState {
     }
 
     pub fn toggle_global_wrap(&mut self) {
+        self.layout_generation += 1;
         self.wrap_long_text = !self.wrap_long_text;
     }
 
@@ -294,6 +331,7 @@ impl DocumentViewState {
     }
 
     pub fn toggle_path(&mut self, doc_index: usize, path: String) {
+        self.layout_generation += 1;
         let key = (doc_index, path);
         if !self.expanded_paths.remove(&key) {
             self.expanded_paths.insert(key);
@@ -301,12 +339,14 @@ impl DocumentViewState {
     }
 
     pub fn toggle_doc_collapsed(&mut self, doc_index: usize) {
+        self.layout_generation += 1;
         if !self.collapsed_docs.remove(&doc_index) {
             self.collapsed_docs.insert(doc_index);
         }
     }
 
     pub fn expand_all(&mut self) {
+        self.layout_generation += 1;
         self.collapsed_docs.clear();
         self.expanded_paths.clear();
         self.default_nested_expanded = true;
@@ -315,6 +355,7 @@ impl DocumentViewState {
     /// Collapses all expanded nested trees first; if every nested tree is
     /// already collapsed, collapses all document cards.
     pub fn collapse_all(&mut self, doc_count: usize) {
+        self.layout_generation += 1;
         if self.default_nested_expanded || !self.expanded_paths.is_empty() {
             self.default_nested_expanded = false;
             self.expanded_paths.clear();
@@ -337,9 +378,69 @@ impl DocumentViewState {
             .as_ref()
             .is_none_or(|cached| cached.key != key);
         if needs_rebuild {
+            let started = Instant::now();
             let docs = parse_documents(result);
+            let parsed = started.elapsed();
             let schema = summarize_fields(&docs);
-            *self.cache.borrow_mut() = Some(ParsedCache { key, docs, schema });
+            tracing::debug!(
+                rows = key.row_count,
+                columns = key.col_count,
+                rows_id = key.rows_id,
+                replaced_id = key.replaced_id,
+                parse_ms = parsed.as_secs_f64() * 1e3,
+                schema_ms = (started.elapsed() - parsed).as_secs_f64() * 1e3,
+                "document view: cache rebuilt"
+            );
+            *self.cache.borrow_mut() = Some(ParsedCache {
+                key,
+                docs: Rc::new(docs),
+                schema,
+            });
+        }
+    }
+
+    /// The list state, reset when the rows or the mode changed and remeasured
+    /// when only a card's height may have (a toggle, Types, wrap).
+    fn sync_list(&self, key: CacheKey, mode: ResultViewMode, docs: &[ParsedDocument]) -> ListState {
+        let signature = LayoutSignature {
+            key,
+            mode,
+            show_types: self.show_types,
+            wrap_long_text: self.wrap_long_text,
+            default_nested_expanded: self.default_nested_expanded,
+            generation: self.layout_generation,
+        };
+        match self.layout_signature.replace(Some(signature)) {
+            Some(previous) if previous == signature => {}
+            Some(previous) if previous.key == key && previous.mode == mode => {
+                self.list.remeasure();
+            }
+            _ => {
+                let fields: usize = docs.iter().map(|doc| doc.fields.len()).sum();
+                let average = fields as f32 / docs.len().max(1) as f32;
+                let hint = CARD_CHROME_HEIGHT + CARD_FIELD_HEIGHT * average;
+                self.list.reset_with_uniform_height(docs.len(), px(hint));
+            }
+        }
+        self.list.clone()
+    }
+
+    /// The toggles a card reads, for the list's item closure, which runs after
+    /// this render returns and so cannot borrow the tab.
+    fn card_snapshot(&self) -> Self {
+        Self {
+            collapsed_docs: self.collapsed_docs.clone(),
+            expanded_paths: self.expanded_paths.clone(),
+            default_nested_expanded: self.default_nested_expanded,
+            wrap_long_text: self.wrap_long_text,
+            unwrapped_fields: self.unwrapped_fields.clone(),
+            show_types: self.show_types,
+            show_schema_strip: self.show_schema_strip,
+            copied_doc: self.copied_doc,
+            cache: RefCell::new(None),
+            list: self.list.clone(),
+            layout_signature: Cell::new(None),
+            layout_generation: self.layout_generation,
         }
     }
 
@@ -953,13 +1054,13 @@ pub(crate) fn render_document_results(
     mode: ResultViewMode,
     results: &Entity<TableState<ResultGrid>>,
     doc_view: &DocumentViewState,
-    scope: &str,
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
     let t = *theme(cx);
     let grid_font = fonts(cx).grid.clone();
     let highlight_theme = cx.theme().highlight_theme.clone();
     let focus_handle = results.focus_handle(cx);
+    let render_started = Instant::now();
 
     let (selected_row, row_meta): (Option<usize>, Vec<(bool, bool, bool)>) = {
         let table = results.read(cx);
@@ -977,6 +1078,7 @@ pub(crate) fn render_document_results(
             .collect();
         (delegate.selected_row(), meta)
     };
+    let prepared = render_started.elapsed();
 
     let cache_borrow = doc_view.cache.borrow();
     let Some(cached) = cache_borrow.as_ref() else {
@@ -991,35 +1093,63 @@ pub(crate) fn render_document_results(
         && !cached.schema.is_empty())
     .then(|| render_schema_strip(&cached.schema, cached.docs.len(), t));
 
-    let cards: Vec<AnyElement> = cached
-        .docs
-        .iter()
-        .map(|doc| {
+    let docs = Rc::clone(&cached.docs);
+    let key = cached.key;
+    drop(cache_borrow);
+    let doc_count = docs.len();
+    let json_bytes: usize = match mode {
+        ResultViewMode::Json => docs.iter().map(|doc| doc.json.len()).sum(),
+        _ => 0,
+    };
+
+    let list_state = doc_view.sync_list(key, mode, &docs);
+    let view = Rc::new(doc_view.card_snapshot());
+    let row_meta = Rc::new(row_meta);
+    // Only the cards in (or near) the viewport reach this, during layout.
+    let render_card = cx.processor(
+        move |_: &mut Workspace, ix: usize, _, cx: &mut Context<Workspace>| {
+            let Some(doc) = docs.get(ix) else {
+                return div().into_any_element();
+            };
             let (editable, edited, marked) = row_meta
                 .get(doc.row_index)
                 .copied()
                 .unwrap_or((false, false, false));
             let selected = selected_row == Some(doc.row_index);
-            match mode {
+            let card = match mode {
                 ResultViewMode::Json => render_json_card(
                     doc,
                     selected,
                     editable,
                     edited,
                     marked,
-                    doc_view,
+                    &view,
                     &grid_font,
                     &highlight_theme,
                     t,
                     cx,
                 ),
                 _ => render_document_card(
-                    doc, selected, editable, edited, marked, doc_view, &grid_font, t, cx,
+                    doc, selected, editable, edited, marked, &view, &grid_font, t, cx,
                 ),
-            }
-        })
-        .collect();
-    drop(cache_borrow);
+            };
+            // The list has no gap or padding of its own.
+            div()
+                .w_full()
+                .px(px(layout::SPACE_MD))
+                .pb(px(layout::SPACE_SM))
+                .when(ix == 0, |item| item.pt(px(layout::SPACE_MD)))
+                .child(card)
+                .into_any_element()
+        },
+    );
+    log_slow_render(
+        mode,
+        doc_count,
+        json_bytes,
+        prepared,
+        render_started.elapsed(),
+    );
 
     div()
         .key_context("DataTable")
@@ -1036,19 +1166,44 @@ pub(crate) fn render_document_results(
         .children(schema_strip)
         .child(
             div()
-                .id("document-results")
+                .relative()
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .overflow_y_scroll()
-                .smooth_scroll(&smooth_scoped("document-results", scope, cx))
-                .p(px(layout::SPACE_MD))
-                .flex()
-                .flex_col()
-                .gap(px(layout::SPACE_SM))
-                .children(cards),
+                .child(list(list_state.clone(), render_card).size_full())
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .child(Scrollbar::vertical(&list_state).id("document-results-scrollbar")),
+                ),
         )
         .into_any_element()
+}
+
+/// A render this slow (or slower) is logged, so a hang on a big collection
+/// shows which stage it spends its time in without logging every frame.
+const SLOW_RENDER: Duration = Duration::from_millis(4);
+
+fn log_slow_render(
+    mode: ResultViewMode,
+    docs: usize,
+    json_bytes: usize,
+    prepared: Duration,
+    total: Duration,
+) {
+    if total < SLOW_RENDER {
+        return;
+    }
+    tracing::debug!(
+        ?mode,
+        docs,
+        json_bytes,
+        prepare_ms = prepared.as_secs_f64() * 1e3,
+        cards_ms = (total - prepared).as_secs_f64() * 1e3,
+        total_ms = total.as_secs_f64() * 1e3,
+        "document view: slow render"
+    );
 }
 
 fn render_schema_strip(summaries: &[FieldSummary], doc_count: usize, t: Theme) -> AnyElement {
@@ -1953,6 +2108,39 @@ fn highlighted_json_lines(text: &str, syntax: &HighlightTheme) -> Vec<StyledText
 mod tests {
     use super::*;
     use crate::db::{Column, Engine, Row};
+
+    /// The cards are a virtual list whose unseen cards are only estimated, so
+    /// the scrollbar has to count those estimates from the first frame and
+    /// through a resize, not only the cards already scrolled past.
+    #[gpui::test]
+    fn the_scrollbar_covers_cards_not_yet_drawn(cx: &mut gpui::TestAppContext) {
+        use gpui::{AppContext as _, Render, Window, point, size};
+
+        struct Cards(ListState);
+        impl Render for Cards {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                list(self.0.clone(), |_, _, _| {
+                    div().h(px(50.)).w_full().into_any_element()
+                })
+                .size_full()
+            }
+        }
+
+        let cx = cx.add_empty_window();
+        let state = ListState::new(0, ListAlignment::Top, px(0.));
+        state.reset_with_uniform_height(100, px(50.));
+        let view = cx.update(|_, cx| cx.new(|_| Cards(state.clone())));
+
+        cx.draw(point(px(0.), px(0.)), size(px(100.), px(200.)), |_, _| {
+            view.clone().into_any_element()
+        });
+        assert_eq!(state.max_offset_for_scrollbar().y, px(4800.));
+
+        cx.draw(point(px(0.), px(0.)), size(px(300.), px(200.)), |_, _| {
+            view.into_any_element()
+        });
+        assert_eq!(state.max_offset_for_scrollbar().y, px(4800.));
+    }
 
     fn make_row(cells: Vec<Option<&str>>) -> Row {
         Row::try_from(
