@@ -18245,8 +18245,8 @@ fn save_as_binds_an_untitled_tab_to_the_file_it_writes(cx: &mut TestAppContext) 
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite(cx);
         cx.simulate_input("SELECT 2;");
-        // Untitled, so Save asks where.
-        cx.simulate_keystrokes("secondary-s");
+        // Save As asks where; Save on an untitled tab names it in the palette.
+        cx.dispatch_action(crate::actions::SaveQueryAs);
         settle(cx);
         let chosen = store::home().expect("the test home").join("report");
         cx.simulate_new_path_selection(|_| Some(chosen));
@@ -19113,7 +19113,7 @@ fn save_as_into_the_saved_queries_folder_lists_the_query(cx: &mut TestAppContext
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite(cx);
         cx.simulate_input("SELECT 2;");
-        cx.simulate_keystrokes("secondary-s");
+        cx.dispatch_action(crate::actions::SaveQueryAs);
         settle(cx);
         let queries = workspace.read_with(cx, |workspace, _| {
             let id = &workspace.profile().expect("a connection in front").id;
@@ -32470,6 +32470,183 @@ fn select_database_keeps_a_catalog_listing_every_database_and_reads_the_one_move
             (Vec::new(), both)
         );
 
+        quit(workspace, cx);
+    });
+}
+
+/// Types `text` into the query tab in front.
+fn type_in_front(workspace: &Entity<Workspace>, cx: &mut VisualTestContext, text: &str) {
+    cx.update(|window, cx| {
+        let editor = workspace
+            .read(cx)
+            .profile()
+            .and_then(|profile| profile.session.active_query_tab())
+            .expect("a query tab is in front")
+            .editor
+            .clone();
+        editor.update(cx, |input, cx| input.set_value(text, window, cx));
+    });
+    settle(cx);
+}
+
+/// The file the query tab in front is bound to.
+fn front_query_file(
+    workspace: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+) -> Option<std::path::PathBuf> {
+    workspace.read_with(cx, |workspace, _| {
+        workspace
+            .profile()?
+            .session
+            .active_query_tab()?
+            .file
+            .as_ref()
+            .map(|file| file.path.clone())
+    })
+}
+
+fn queries_folder() -> std::path::PathBuf {
+    super::project_queries::queries_root().expect("the test home has a home")
+}
+
+/// Ctrl+S on a tab never saved, then `name` typed into the palette.
+fn save_named(workspace: &Entity<Workspace>, cx: &mut VisualTestContext, name: &str) {
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.save_query(&crate::actions::SaveQuery, window, cx)
+    });
+    settle(cx);
+    assert!(matches!(
+        palette_mode(workspace, cx),
+        Some(PaletteMode::NameQuery)
+    ));
+    type_name_and_enter(cx, name);
+}
+
+/// A name typed into the palette's field, and Enter.
+fn type_name_and_enter(cx: &mut VisualTestContext, name: &str) {
+    cx.simulate_input(name);
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+}
+
+#[gpui::test]
+fn ctrl_s_names_a_new_query_in_dbdelve_and_saves_it_in_its_groups_folder(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = two_connections_folded(cx);
+        type_in_front(&workspace, cx, "select 1");
+        save_named(&workspace, cx, "daily");
+
+        let path = queries_folder().join("daily.sql");
+        assert_eq!(
+            std::fs::read_to_string(&path).ok().as_deref(),
+            Some("select 1")
+        );
+        assert_eq!(
+            front_query_file(&workspace, cx),
+            Some(crate::sql_file::canonical(&path)),
+            "the tab is bound to the file it was saved as"
+        );
+
+        // `b` is in Zoo: its queries go in Zoo's folder.
+        workspace.update(cx, |workspace, cx| workspace.make_front("b", cx));
+        settle(cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.new_query(&crate::actions::NewQuery, window, cx)
+        });
+        settle(cx);
+        type_in_front(&workspace, cx, "select 2");
+        save_named(&workspace, cx, "zoo counts");
+        let path = queries_folder().join("Zoo").join("zoo counts.sql");
+        assert_eq!(
+            std::fs::read_to_string(path).ok().as_deref(),
+            Some("select 2")
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_saved_query_is_renamed_in_dbdelve_and_its_tab_follows(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = two_connections_folded(cx);
+        type_in_front(&workspace, cx, "select 1");
+        save_named(&workspace, cx, "daily");
+        let old = queries_folder().join("daily.sql");
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.name_query_to_rename(old.clone(), window, cx)
+        });
+        settle(cx);
+        assert!(matches!(
+            palette_mode(&workspace, cx),
+            Some(PaletteMode::NameQuery)
+        ));
+        // The field holds the old name, to type over.
+        cx.simulate_keystrokes("ctrl-a");
+        type_name_and_enter(cx, "weekly");
+
+        let new = queries_folder().join("weekly.sql");
+        assert!(!old.exists());
+        assert_eq!(
+            std::fs::read_to_string(&new).ok().as_deref(),
+            Some("select 1")
+        );
+        assert_eq!(
+            front_query_file(&workspace, cx),
+            Some(crate::sql_file::canonical(&new))
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_name_another_query_in_the_folder_has_is_refused(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = two_connections_folded(cx);
+        std::fs::create_dir_all(queries_folder()).expect("the folder is made");
+        std::fs::write(queries_folder().join("daily.sql"), "select 0").expect("written");
+        type_in_front(&workspace, cx, "select 1");
+        save_named(&workspace, cx, "daily");
+
+        assert_eq!(
+            std::fs::read_to_string(queries_folder().join("daily.sql"))
+                .ok()
+                .as_deref(),
+            Some("select 0"),
+            "the query already there is not written over"
+        );
+        assert_eq!(front_query_file(&workspace, cx), None);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_groups_menu_offers_its_own_connections_and_a_renamed_project_keeps_its_queries(
+    cx: &mut TestAppContext,
+) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = two_connections_folded(cx);
+        workspace.read_with(cx, |workspace, _| {
+            assert_eq!(
+                workspace.group_connections(None),
+                [("a".to_string(), "Birds".to_string())]
+            );
+            assert_eq!(
+                workspace.group_connections(Some("Zoo")),
+                [("b".to_string(), "Flocks".to_string())]
+            );
+        });
+        let zoo = queries_folder().join("Zoo");
+        std::fs::create_dir_all(&zoo).expect("the folder is made");
+        std::fs::write(zoo.join("q.sql"), "select 1").expect("written");
+
+        run_command(
+            &workspace,
+            cx,
+            Command::RenameProject("Zoo".into(), "Aviary".into()),
+        );
+        assert!(!zoo.exists());
+        assert!(queries_folder().join("Aviary").join("q.sql").exists());
         quit(workspace, cx);
     });
 }

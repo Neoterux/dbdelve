@@ -787,6 +787,7 @@ impl Workspace {
             }
             Command::NameProject(at) => self.open_palette(PaletteMode::NameProject(at), window, cx),
             Command::CreateProject(name) => self.create_project(name, cx),
+            Command::NameQuery(name) => self.finish_query_naming(name, cx),
             Command::RenameProject(old, name) => self.rename_project(&old, name, cx),
             Command::DeleteProject(name) => self.remove_project(&name, cx),
             Command::NextProfile => self.cycle_profile(1, cx),

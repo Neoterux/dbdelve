@@ -190,6 +190,9 @@ pub enum Mode {
     /// The field takes a project's name, and the one row confirms it: a new
     /// project, or the one at this index renamed.
     NameProject(Option<usize>),
+    /// The field takes a query's name, for what the workspace's
+    /// `query_naming` holds: a tab never saved, or a file renamed.
+    NameQuery,
     /// Every project, to rename or delete one.
     Projects(ProjectVerb),
     /// Every saved query, to delete one.
@@ -242,6 +245,7 @@ impl Mode {
             Mode::MoveToProject(_) => "Move to a project…",
             Mode::NameProject(None) => "Name the new project…",
             Mode::NameProject(Some(_)) => "Rename the project…",
+            Mode::NameQuery => "Name the query…",
             Mode::Projects(ProjectVerb::Rename) => "Rename a project…",
             Mode::Projects(ProjectVerb::Delete) => "Delete a project…",
             Mode::DeleteQuery => "Delete a saved query…",
@@ -275,6 +279,7 @@ impl Mode {
             Mode::MoveToProject(_) => "Move to project",
             Mode::NameProject(None) => "New project",
             Mode::NameProject(Some(_)) | Mode::Projects(ProjectVerb::Rename) => "Rename project",
+            Mode::NameQuery => "Query name",
             Mode::Projects(ProjectVerb::Delete) | Mode::Confirm(Target::Project(_)) => {
                 "Delete project"
             }
@@ -293,6 +298,7 @@ impl Mode {
             Mode::MoveToProject(_) => "Move",
             Mode::NameProject(None) => "Create",
             Mode::NameProject(Some(_)) => "Rename",
+            Mode::NameQuery => "Save",
             Mode::Confirm(Target::Connection(_) | Target::Unavailable(_)) => "Remove",
             Mode::Confirm(Target::Project(_)) | Mode::DeleteQuery => "Delete",
             _ => "Select",
@@ -426,6 +432,8 @@ pub enum Command {
     /// Put the palette back up to take a project's name.
     NameProject(Option<usize>),
     CreateProject(String),
+    /// The name typed for the query the workspace's `query_naming` holds.
+    NameQuery(String),
     /// From the first name to the second.
     RenameProject(String, String),
     DeleteProject(String),
@@ -1185,6 +1193,8 @@ pub enum PaletteEvent {
 
 /// What the name field of [`Mode::NameProject`] is checked against.
 struct Naming {
+    /// A query's name rather than a project's.
+    query: bool,
     /// The project's name as it was, on a rename.
     renaming: Option<String>,
     taken: Vec<String>,
@@ -1272,7 +1282,7 @@ impl Palette {
             (Mode::Projects(verb), _) => project_items(verb, &workspace.projects),
             (Mode::DeleteQuery, Some(profile)) => delete_query_items(profile),
             (Mode::Confirm(target), _) => confirm_items(workspace, target),
-            (Mode::NameProject(_), _) => Vec::new(),
+            (Mode::NameProject(_) | Mode::NameQuery, _) => Vec::new(),
             (Mode::Search(_), Some(profile)) => search_items(workspace, profile, cx),
             (Mode::Font(slot), _) => font_items(slot, cx),
             (Mode::Database, Some(profile)) => database_items(profile),
@@ -1290,7 +1300,17 @@ impl Palette {
             items.retain(|item| !waits_for_import(item.scope, &item.command));
         }
         let naming = match mode {
+            Mode::NameQuery => Some(Naming {
+                query: true,
+                renaming: workspace
+                    .query_naming
+                    .as_ref()
+                    .and_then(|naming| naming.renaming()),
+                taken: workspace.query_names_taken(),
+                refusal: None,
+            }),
             Mode::NameProject(renaming) => Some(Naming {
+                query: false,
                 renaming: renaming
                     .and_then(|at| workspace.projects.get(at))
                     .map(|project| project.name.clone()),
@@ -2038,13 +2058,19 @@ impl Palette {
 
     fn render_empty(&self, t: Theme) -> impl IntoElement {
         let (title, line) = match self.mode {
-            Mode::NameProject(_) => match self.naming.as_ref().and_then(|n| n.refusal.clone()) {
-                Some(refusal) => ("Pick another name".to_string(), refusal),
-                None => (
-                    "Name the project".to_string(),
-                    "Type its name, then press Enter.".to_string(),
-                ),
-            },
+            Mode::NameProject(_) | Mode::NameQuery => {
+                match self.naming.as_ref().and_then(|n| n.refusal.clone()) {
+                    Some(refusal) => ("Pick another name".to_string(), refusal),
+                    None => (
+                        match self.mode {
+                            Mode::NameQuery => "Name the query",
+                            _ => "Name the project",
+                        }
+                        .to_string(),
+                        "Type its name, then press Enter.".to_string(),
+                    ),
+                }
+            }
             Mode::ImportTheme(source, side) if self.items.is_empty() => (
                 "No themes found".to_string(),
                 match side {
@@ -3033,6 +3059,9 @@ fn naming_items(typed: &str, naming: &Naming) -> (Vec<Item>, Option<String>) {
     if name.is_empty() {
         return (Vec::new(), None);
     }
+    if naming.query {
+        return query_naming_items(name, naming);
+    }
     if let Some(refusal) = crate::workspace::project_name_refusal(
         name,
         naming.renaming.as_deref(),
@@ -3055,6 +3084,25 @@ fn naming_items(typed: &str, naming: &Naming) -> (Vec<Item>, Option<String>) {
             Command::CreateProject(name.to_string()),
         ),
     };
+    (vec![item], None)
+}
+
+/// The one row that saves or renames a query as `name`, or why it cannot be:
+/// not a name a file can have, or one a query in the same folder has.
+fn query_naming_items(name: &str, naming: &Naming) -> (Vec<Item>, Option<String>) {
+    if let Some(refusal) =
+        crate::session::query_name_refusal(name, naming.renaming.as_deref(), &naming.taken)
+    {
+        return (Vec::new(), Some(refusal));
+    }
+    if naming.renaming.as_deref() == Some(name) {
+        return (Vec::new(), Some(format!("Type a new name for {name}.")));
+    }
+    let label = match &naming.renaming {
+        Some(old) => format!("Rename {old} to {name}"),
+        None => format!("Save as {name}.sql"),
+    };
+    let item = Item::new(label, icon::RENAME, Command::NameQuery(name.to_string()));
     (vec![item], None)
 }
 
@@ -5942,6 +5990,7 @@ mod tests {
     #[test]
     fn the_name_field_offers_one_row_unless_the_name_is_empty_or_taken() {
         let naming = |renaming: Option<&str>| Naming {
+            query: false,
             renaming: renaming.map(str::to_string),
             taken: vec!["Billing".into(), "Analytics".into()],
             refusal: None,
@@ -5966,6 +6015,7 @@ mod tests {
     #[test]
     fn a_rename_to_the_name_it_has_offers_no_row() {
         let naming = Naming {
+            query: false,
             renaming: Some("Billing".into()),
             taken: vec!["Billing".into()],
             refusal: None,

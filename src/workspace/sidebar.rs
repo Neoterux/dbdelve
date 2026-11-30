@@ -1346,6 +1346,19 @@ impl Workspace {
                     );
                 }
             }
+            // No project's row, or a project's: new queries on its
+            // connections, and the queries saved in its folder.
+            if let Some(project) = crate::sidebar::group_of_row(id) {
+                let project = project.as_deref();
+                return super::project_queries::group_menu(
+                    menu,
+                    state.group_connections(project),
+                    state.group_folder(project),
+                    &menu_workspace,
+                    window,
+                    cx,
+                );
+            }
             let shortcut = menu_shortcuts.get(id).cloned();
             if model::unscoped(id).is_some_and(|scoped| scoped.inner == FILES_GROUP) {
                 return files_group_menu(menu, state.settings.files_order, &menu_workspace);

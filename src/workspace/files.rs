@@ -498,7 +498,13 @@ impl Workspace {
                 let id = tab.id;
                 self.save_in_place(vec![id], false, window, cx);
             }
-            None => self.save_query_as(&SaveQueryAs, window, cx),
+            // Named in the palette, into its group's folder; the system's
+            // dialog stays Save As's.
+            None => {
+                if !self.name_query_to_save(window, cx) {
+                    self.save_query_as(&SaveQueryAs, window, cx);
+                }
+            }
         }
     }
 
@@ -878,7 +884,7 @@ impl Workspace {
     /// ponytail: written on the window's thread, so a file on a stalled mount
     /// holds the window until the write gives up; the blocking pool is the
     /// upgrade, with the text written kept as the saved text.
-    fn save_tab(
+    pub(super) fn save_tab(
         &mut self,
         profile_id: &str,
         id: u64,

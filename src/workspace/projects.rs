@@ -253,6 +253,7 @@ impl Workspace {
         if self.name_refused(&name, Some(old), cx) {
             return;
         }
+        self.rename_group_folder(old, &name);
         if self.collapsed_projects.remove(old) {
             self.collapsed_projects.insert(name.clone());
         }

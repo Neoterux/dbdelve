@@ -186,6 +186,16 @@ pub(crate) fn project_row(name: &str) -> String {
     format!("project:{}:{name}", name.len())
 }
 
+/// The group a group's row stands for: `Some(None)` for No project's,
+/// `Some(Some(name))` for a project's, `None` for any other row.
+pub(crate) fn group_of_row(id: &str) -> Option<Option<String>> {
+    if id == NO_PROJECT_ROW {
+        return Some(None);
+    }
+    let (len, name) = id.strip_prefix("project:")?.split_once(':')?;
+    (len.parse::<usize>().ok()? == name.len()).then(|| Some(name.to_string()))
+}
+
 /// The row of the group a connection is in: a project's, or `None` for the
 /// connections in none.
 pub(crate) fn group_row(project: Option<&str>) -> String {
@@ -1662,6 +1672,19 @@ mod tests {
         folds: &HashMap<String, bool>,
     ) -> SidebarTree {
         super::build(projects, listed, folds, ListingScope::All, None, "")
+    }
+
+    #[test]
+    fn a_group_row_reads_back_as_its_group_and_no_other_row_does() {
+        assert_eq!(group_of_row(NO_PROJECT_ROW), Some(None));
+        for name in ["Ops", "a:b", ""] {
+            assert_eq!(
+                group_of_row(&project_row(name)),
+                Some(Some(name.to_string()))
+            );
+        }
+        assert_eq!(group_of_row(&connection_row("Ops")), None);
+        assert_eq!(group_of_row("project:9:Ops"), None);
     }
 
     #[test]

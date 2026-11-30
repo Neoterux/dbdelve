@@ -25,6 +25,7 @@ mod import_rows;
 mod modes;
 mod objects;
 mod profiles;
+pub(crate) mod project_queries;
 mod projects;
 mod queries;
 mod query_move;
@@ -422,6 +423,8 @@ pub(crate) struct Workspace {
     /// Where the last SQL file was opened or saved, for Save As to start in.
     /// Kept for the session only.
     pub(crate) sql_directory: Option<PathBuf>,
+    /// What the palette's query name field names, while it is up.
+    pub(crate) query_naming: Option<project_queries::QueryNaming>,
     /// What the window's edited mark was last set to, so it is set only when
     /// it changes rather than every frame.
     pub(crate) window_edited: bool,
@@ -661,6 +664,7 @@ impl Workspace {
             queries_notice: None,
             runs_on_connect: Vec::new(),
             sql_directory: None,
+            query_naming: None,
             window_edited: false,
             project_name_error: None,
             welcome_needs_focus: true,
