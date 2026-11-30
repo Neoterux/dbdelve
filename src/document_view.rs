@@ -14,11 +14,12 @@ use std::{
 };
 
 use gpui::{
-    AnyElement, Context, Div, Entity, Focusable, FontWeight, HighlightStyle, InteractiveElement,
-    IntoElement, ListAlignment, ListState, MouseButton, MouseDownEvent, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, StyledText, div, list,
-    prelude::FluentBuilder, px,
+    AnyElement, ClipboardItem, Context, Div, ElementId, Entity, Focusable, FontWeight,
+    HighlightStyle, InteractiveElement, IntoElement, ListAlignment, ListState, MouseButton,
+    MouseDownEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled, StyledText,
+    Window, div, list, prelude::FluentBuilder, px,
 };
+use gpui_base::{SelectableText, TextSelection};
 use gpui_component::{
     ActiveTheme, RopeExt,
     highlighter::{HighlightTheme, SyntaxHighlighter},
@@ -28,7 +29,7 @@ use gpui_component::{
 };
 
 use crate::{
-    Workspace,
+    CopySelection, Workspace,
     db::{MISSING, QueryResult, ResultViewMode},
     icons::icon,
     result_grid::{FIELD_DISPLAY_LIMIT, ResultGrid},
@@ -1159,6 +1160,7 @@ pub(crate) fn render_document_results(
         .min_w_0()
         .flex()
         .flex_col()
+        .on_action(cx.listener(copy_selected_text))
         .on_action(cx.listener(Workspace::delete_row))
         .on_action(cx.listener(Workspace::copy_row))
         .on_action(cx.listener(Workspace::copy_rows))
@@ -1897,7 +1899,10 @@ fn render_doc_field(
                             .text_ellipsis()
                             .whitespace_nowrap()
                             .text_color(t.syntax_string)
-                            .child(format!(r#""{preview}""#)),
+                            .child(SelectableText::new(
+                                value_text_id(row, path),
+                                format!(r#""{preview}""#),
+                            )),
                     )
                     .child(
                         button(
@@ -1962,7 +1967,10 @@ fn render_doc_field(
                             .pl(px(Control::Inline.height() + layout::SPACE_SM))
                             .pr(px(layout::SPACE_SM))
                             .text_color(t.syntax_string)
-                            .child(format!(r#""{shown}""#)),
+                            .child(SelectableText::new(
+                                value_text_id(row, path),
+                                format!(r#""{shown}""#),
+                            )),
                     )
                     .when(clipped, |block| {
                         block.child(
@@ -1982,7 +1990,7 @@ fn render_doc_field(
             }
         }
         scalar => {
-            let value_el = render_scalar_value(scalar, t);
+            let value_el = render_scalar_value(scalar, value_text_id(row, path), t);
             div()
                 .group(field_group)
                 .w_full()
@@ -2016,48 +2024,56 @@ fn render_doc_field(
     }
 }
 
-fn render_scalar_value(value: &DocValue, t: Theme) -> AnyElement {
-    match value {
-        DocValue::ObjectId(hex) => div()
-            .text_color(t.accent)
-            .child(format!(r#"ObjectId("{hex}")"#))
-            .into_any_element(),
-        DocValue::String(s) => div()
-            .text_color(t.syntax_string)
-            .child(format!(r#""{s}""#))
-            .into_any_element(),
+/// `cmd+c` with text selected in a card copies that text, so part of a long
+/// value can be taken; with nothing selected it falls through to the grid's
+/// own copy, as before.
+fn copy_selected_text(
+    _: &mut Workspace,
+    _: &CopySelection,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let text = TextSelection::selected_text(window, cx);
+    let text = text.trim();
+    if text.is_empty() {
+        cx.propagate();
+        return;
+    }
+    cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+}
+
+/// The selectable run of a field's value, unique within the page.
+fn value_text_id(row: usize, path: &str) -> ElementId {
+    ElementId::Name(format!("doc-value-{row}-{path}").into())
+}
+
+/// A scalar value, as text the mouse can select part of.
+fn render_scalar_value(value: &DocValue, id: ElementId, t: Theme) -> AnyElement {
+    let (text, color, italic): (SharedString, _, _) = match value {
+        DocValue::ObjectId(hex) => (format!(r#"ObjectId("{hex}")"#).into(), t.accent, false),
+        DocValue::String(s) => (format!(r#""{s}""#).into(), t.syntax_string, false),
         DocValue::Int32(n) | DocValue::Int64(n) | DocValue::Double(n) | DocValue::Decimal128(n) => {
-            div()
-                .text_color(t.syntax_number)
-                .child(n.clone())
-                .into_any_element()
+            (n.clone().into(), t.syntax_number, false)
         }
-        DocValue::Bool(b) => div()
-            .text_color(t.syntax_keyword)
-            .child(if *b { "true" } else { "false" })
-            .into_any_element(),
-        DocValue::Date(iso) => div()
-            .text_color(t.syntax_type)
-            .child(iso.clone())
-            .into_any_element(),
-        DocValue::Null => div()
-            .text_color(t.text_faint)
-            .italic()
-            .child("null")
-            .into_any_element(),
+        DocValue::Bool(b) => (
+            (if *b { "true" } else { "false" }).into(),
+            t.syntax_keyword,
+            false,
+        ),
+        DocValue::Date(iso) => (iso.clone().into(), t.syntax_type, false),
+        DocValue::Null => ("null".into(), t.text_faint, true),
         DocValue::Binary(s)
         | DocValue::Regex(s)
         | DocValue::Timestamp(s)
-        | DocValue::JavaScript(s) => div()
-            .text_color(t.text_muted)
-            .child(s.clone())
-            .into_any_element(),
-        DocValue::Special { display, .. } => div()
-            .text_color(t.text_muted)
-            .child(display.clone())
-            .into_any_element(),
-        DocValue::Object(_) | DocValue::Array(_) => div().into_any_element(),
-    }
+        | DocValue::JavaScript(s) => (s.clone().into(), t.text_muted, false),
+        DocValue::Special { display, .. } => (display.clone().into(), t.text_muted, false),
+        DocValue::Object(_) | DocValue::Array(_) => return div().into_any_element(),
+    };
+    div()
+        .text_color(color)
+        .when(italic, |value| value.italic())
+        .child(SelectableText::new(id, text))
+        .into_any_element()
 }
 
 thread_local! {
