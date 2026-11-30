@@ -448,9 +448,8 @@ impl Workspace {
         }
     }
 
-    /// The right half of the dock: what the selected row is. A placeholder
-    /// for now; each arm is where that node's own pane goes (a console's
-    /// output log, a connection's sessions).
+    /// The right half of the dock: what the selected row is. A console's is
+    /// its Output; a connection's is every one of its consoles' at once.
     fn render_services_detail(
         &self,
         selected: Option<&model::Node>,
@@ -495,15 +494,18 @@ impl Workspace {
         };
         let pane = pane.child(title(node.label.clone()));
         match &node.id {
-            NodeId::Console { profile, .. } => {
-                pane.when_some(profile_of(profile), |pane, profile| {
-                    pane.child(line(format!("Console on {}", profile.name)))
-                        .child(line(described(profile)))
-                })
+            NodeId::Console { profile, tab } => {
+                return self.render_console_output(profile, Some(*tab), cx);
             }
             NodeId::Connection(profile) => pane
                 .children(profile_of(profile).map(|profile| line(described(profile))))
-                .child(line(count(node.children.len(), "console", "consoles"))),
+                .child(line(count(node.children.len(), "console", "consoles")))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .child(self.render_console_output(profile, None, cx)),
+                ),
             NodeId::Group(_) | NodeId::Root => pane.child(line(count(
                 connections_under(node),
                 "connection",

@@ -269,6 +269,12 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   tooltip saying why. A row whose session holds a transaction open
   (`Listed::in_transaction`, `Console::in_transaction`) wears a `Tx` marker
   on the edited wash.
+  A console's detail is its Output (`console_output`): a line per recorded
+  run as it is sent and as it lands (its outcome off the same
+  `HistoryEntry` the history writes, after any server messages), in a
+  ring of 500 on `QueryTab::output`, in memory only; a connection's merges
+  its consoles'. It is written only where the history is, so a preview, an
+  Explain or a reviewed apply leaves no line.
 - **The titlebar's project and connection open the palette on Connections**
   (`Workspace::open_connections`, also `SwitchConnection`, no default chord);
   there is no switcher panel of its own. That scope is a tree

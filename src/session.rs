@@ -3538,6 +3538,9 @@ pub(crate) struct QueryTab {
     /// session back here, and never moves the profile's own database or
     /// schema.
     pub(crate) binding: Option<Binding>,
+    /// What this tab ran, as the Services dock's Output shows it. Not
+    /// persisted: the history is what outlives the tab.
+    pub(crate) output: crate::console_output::Log,
 }
 
 /// A plan, and what it is a plan of.
@@ -4204,6 +4207,7 @@ impl QueryTab {
             row_panel_filter: Default::default(),
             row_panel_split: cx.new(|_| ResizableState::default()),
             binding: None,
+            output: Default::default(),
         }
     }
 

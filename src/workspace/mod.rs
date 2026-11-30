@@ -5,6 +5,7 @@
 //! inherent impl rather than types of their own.
 
 mod commands;
+mod console_output;
 mod diagrams;
 #[cfg(test)]
 mod e2e;

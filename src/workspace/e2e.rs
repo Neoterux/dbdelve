@@ -662,6 +662,53 @@ fn a_query_typed_and_run_from_the_keyboard_lands_its_rows(cx: &mut TestAppContex
 }
 
 #[gpui::test]
+fn a_console_selected_in_the_services_dock_shows_what_it_ran(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_input("select 1");
+        cx.simulate_keystrokes("secondary-enter");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("secondary-a");
+        cx.simulate_input("select * from no_such_table");
+        cx.simulate_keystrokes("secondary-enter");
+        cx.run_until_parked();
+
+        cx.simulate_keystrokes("secondary-k s");
+        settle(cx);
+        let id = query_tab(&workspace, cx, |tab, _, _| tab.id);
+        click_selector(cx, format!("services-console-e2e-{id}").leak());
+        assert!(cx.debug_bounds("services-output").is_some());
+
+        let said = query_tab(&workspace, cx, |tab, _, _| {
+            tab.output
+                .entries()
+                .map(|entry| {
+                    // Past the clock, which reads the machine's zone.
+                    let line = crate::console_output::line(entry);
+                    line.split_once("] ").map(|(_, said)| said.to_string())
+                })
+                .collect::<Option<Vec<_>>>()
+                .expect("every line starts with its time")
+        });
+        assert_eq!(said.len(), 4, "{said:?}");
+        assert_eq!(said[0], "E2E> select 1");
+        assert!(said[1].starts_with("1 row retrieved in "), "{said:?}");
+        assert_eq!(said[2], "E2E> select * from no_such_table");
+        assert!(said[3].contains("no_such_table"), "{said:?}");
+        query_tab(&workspace, cx, |tab, _, _| {
+            assert!(tab.output.entries().nth(3).unwrap().event.is_error())
+        });
+
+        click_selector(cx, "services-output-clear");
+        query_tab(&workspace, cx, |tab, _, _| {
+            assert_eq!(tab.output.entries().count(), 0)
+        });
+
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn hidden_results_come_back_from_the_keyboard_and_for_a_refused_run(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite(cx);

@@ -5,6 +5,7 @@ mod actions;
 mod channel;
 mod completion;
 mod connection_form;
+mod console_output;
 mod db;
 mod diagram;
 mod diagram_view;

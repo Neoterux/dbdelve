@@ -2634,6 +2634,9 @@ impl Workspace {
             }
             _ => None,
         };
+        if let (Some(run), Tab::Query(query)) = (&recorded, tab) {
+            self.log_sent(&id, generation, query, run);
+        }
         // The user's own work, whichever profile the run belongs to: the one
         // thing besides a catalog read that keeps an idle timeout away.
         self.mark_activity(&id, cx);
@@ -3761,6 +3764,7 @@ impl Workspace {
 
                     if let Some(landed) = landed {
                         unrecorded = None;
+                        workspace.log_landed(&id, generation, tab, lane.as_ref(), &landed);
                         let _ = store::append_history(&id, &landed);
                         workspace.remember_run(&id, landed);
                     }
