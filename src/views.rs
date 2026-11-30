@@ -328,9 +328,9 @@ fn render_editor_surface(
         .child(
             resizable_panel()
                 .size(px(editor_height + bar))
-                .size_range(
-                    px(layout::EDITOR_MIN_HEIGHT + bar)..px(layout::EDITOR_MAX_HEIGHT + bar),
-                )
+                // No ceiling: the results pane's own minimum is what stops the
+                // divider, so on a tall window it can go as low as that allows.
+                .size_range(px(layout::EDITOR_MIN_HEIGHT + bar)..gpui::Pixels::MAX)
                 .child(top),
         )
         .child(
