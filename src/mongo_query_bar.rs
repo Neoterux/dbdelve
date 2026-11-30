@@ -464,7 +464,7 @@ pub(crate) fn render_options_button(bar: &MongoQueryBar, sort: &[SortKey], t: Th
     } else {
         Tone::Quiet
     };
-    icon_label_button(
+    let button = icon_label_button(
         "toggle-query-options",
         icon_path::SLIDERS,
         label,
@@ -485,8 +485,34 @@ pub(crate) fn render_options_button(bar: &MongoQueryBar, sort: &[SortKey], t: Th
     )
     .on_click(|_, window, cx| {
         window.dispatch_action(Box::new(ToggleQueryOptions), cx);
+    });
+    // With the drawer closed its Find button is out of sight, so the toolbar
+    // carries one: a filter can be run without opening the options first.
+    div()
+        .flex()
+        .items_center()
+        .gap(px(layout::SPACE_XS))
+        .child(button)
+        .when(!bar.expanded, |row| {
+            row.child(render_find_button("query-bar-find-collapsed", t))
+        })
+        .into_any_element()
+}
+
+/// Runs the pending filters and options, from the drawer or the toolbar.
+fn render_find_button(id: &'static str, t: Theme) -> impl IntoElement {
+    icon_label_button(
+        id,
+        icon_path::RUN,
+        "Find",
+        Tone::Primary,
+        Control::Compact,
+        t,
+    )
+    .tooltip("Apply pending filters and options")
+    .on_click(|_, window, cx| {
+        window.dispatch_action(Box::new(ApplyQueryOptions), cx);
     })
-    .into_any_element()
 }
 
 /// The expanded Compass-style query options drawer: Projection, Visual Sort
@@ -922,20 +948,7 @@ pub(crate) fn render_drawer(
                 window.dispatch_action(Box::new(OpenGeneratedQuery), cx);
             }),
         )
-        .child(
-            icon_label_button(
-                "query-bar-find",
-                icon_path::RUN,
-                "Find",
-                Tone::Primary,
-                Control::Compact,
-                t,
-            )
-            .tooltip("Apply pending filters and options")
-            .on_click(|_, window, cx| {
-                window.dispatch_action(Box::new(ApplyQueryOptions), cx);
-            }),
-        );
+        .child(render_find_button("query-bar-find", t));
 
     div()
         .w_full()
