@@ -32475,6 +32475,140 @@ fn select_database_keeps_a_catalog_listing_every_database_and_reads_the_one_move
 }
 
 #[gpui::test]
+fn the_services_toolbar_opens_a_console_on_the_selected_connection_and_jumps_to_tabs(
+    cx: &mut TestAppContext,
+) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_keystrokes("secondary-k s");
+        settle(cx);
+        let tabs = |workspace: &Entity<Workspace>, cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, _| {
+                workspace.profile().unwrap().session.queries.len()
+            })
+        };
+        let first = workspace.read_with(cx, |workspace, _| {
+            workspace.profile().unwrap().session.active
+        });
+        let Tab::Query(first_id) = first else {
+            panic!("the saved profile opens on a query tab");
+        };
+
+        // With nothing selected there is no connection to open one on.
+        let before = tabs(&workspace, cx);
+        click_selector(cx, "services-new-console");
+        assert_eq!(tabs(&workspace, cx), before);
+
+        click_selector(cx, "services-connection-e2e");
+        click_selector(cx, "services-new-console");
+        assert_eq!(tabs(&workspace, cx), before + 1);
+        let opened = workspace.read_with(cx, |workspace, _| {
+            workspace.profile().unwrap().session.active
+        });
+        let Tab::Query(opened_id) = opened else {
+            panic!("a new console is a query tab");
+        };
+        assert_ne!(opened_id, first_id);
+        assert!(
+            cx.debug_bounds(format!("services-console-e2e-{opened_id}").leak())
+                .is_some(),
+            "the new console is listed at once"
+        );
+        workspace.read_with(cx, |workspace, _| {
+            assert_eq!(
+                workspace.services.selected,
+                Some(crate::services::NodeId::Console {
+                    profile: "e2e".into(),
+                    tab: opened_id,
+                })
+            );
+        });
+
+        // On a selected console, + opens another on its connection too.
+        click_selector(cx, "services-new-console");
+        assert_eq!(tabs(&workspace, cx), before + 2);
+
+        // Jump brings a selected console's tab back to the front.
+        workspace.update(cx, |workspace, cx| {
+            workspace.services.selected = Some(crate::services::NodeId::Console {
+                profile: "e2e".into(),
+                tab: first_id,
+            });
+            cx.notify();
+        });
+        settle(cx);
+        click_selector(cx, "services-jump");
+        workspace.read_with(cx, |workspace, _| {
+            assert_eq!(workspace.profile().unwrap().session.active, first);
+        });
+
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn collapse_all_in_the_services_dock_hides_the_consoles_and_expand_all_shows_them(
+    cx: &mut TestAppContext,
+) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_keystrokes("secondary-k s");
+        settle(cx);
+        let Tab::Query(id) = workspace.read_with(cx, |workspace, _| {
+            workspace.profile().unwrap().session.active
+        }) else {
+            panic!("the saved profile opens on a query tab");
+        };
+        let console: &'static str = format!("services-console-e2e-{id}").leak();
+        assert!(cx.debug_bounds(console).is_some());
+
+        click_selector(cx, "services-collapse-all");
+        assert!(cx.debug_bounds(console).is_none());
+        assert!(
+            cx.debug_bounds("services-connection-e2e").is_some(),
+            "the root stays open, so the connections still show"
+        );
+
+        click_selector(cx, "services-expand-all");
+        assert!(cx.debug_bounds(console).is_some());
+
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn the_services_eye_lists_a_disconnected_connection_with_its_tabs(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let profiles = sqlite_profile("live", "Live", "") + &sqlite_profile("idle", "Idle", "");
+        let (workspace, cx) = launch_connections(cx, "", "", &profiles);
+        settle(cx);
+        cx.simulate_keystrokes("secondary-k s");
+        settle(cx);
+        let idle_tab = workspace.read_with(cx, |workspace, _| {
+            let idle = workspace.profiles.iter().find(|p| p.id == "idle").unwrap();
+            assert!(!matches!(idle.state, ProfileState::Connected(_)));
+            idle.session.queries[0].id
+        });
+        let idle_console: &'static str = format!("services-console-idle-{idle_tab}").leak();
+        assert!(cx.debug_bounds("services-connection-live").is_some());
+        assert!(
+            cx.debug_bounds("services-connection-idle").is_none(),
+            "idle connections are hidden by default"
+        );
+
+        click_selector(cx, "services-show-idle");
+        assert!(workspace.read_with(cx, |workspace, _| workspace.services.show_idle));
+        assert!(cx.debug_bounds("services-connection-idle").is_some());
+        assert!(cx.debug_bounds(idle_console).is_some());
+
+        click_selector(cx, "services-show-idle");
+        assert!(cx.debug_bounds("services-connection-idle").is_none());
+        assert!(cx.debug_bounds(idle_console).is_none());
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn the_services_dock_lists_the_consoles_and_a_click_on_one_brings_its_tab_forward(
     cx: &mut TestAppContext,
 ) {

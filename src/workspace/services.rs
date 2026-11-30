@@ -7,6 +7,8 @@
 //! routes a click or a menu entry into what the tab strip and the palette
 //! already do. Nothing here opens, runs or closes anything of its own.
 
+mod toolbar;
+
 use std::collections::HashSet;
 
 use gpui::{Entity, MouseButton, SharedString};
@@ -32,6 +34,9 @@ pub(crate) struct ServicesDock {
     pub(crate) panes: Entity<ResizableState>,
     pub(crate) collapsed: HashSet<NodeId>,
     pub(crate) selected: Option<NodeId>,
+    /// The eye toggle: list connections that are not connected but have tabs
+    /// open, dimmed. Off by default, as the dock lists what is running.
+    pub(crate) show_idle: bool,
 }
 
 impl ServicesDock {
@@ -42,6 +47,7 @@ impl ServicesDock {
             panes: cx.new(|_| ResizableState::default()),
             collapsed: HashSet::new(),
             selected: None,
+            show_idle: false,
         }
     }
 }
@@ -122,7 +128,11 @@ impl Workspace {
     }
 
     fn services_tree(&self) -> model::Node {
-        model::tree(&self.projects, &self.services_listed())
+        model::tree(
+            &self.projects,
+            &self.services_listed(),
+            self.services.show_idle,
+        )
     }
 
     /// A row was clicked: it becomes the selection, and a console's tab
@@ -237,9 +247,9 @@ impl Workspace {
             .into_any_element()
     }
 
-    /// The bar over the dock. Only a title for now: the dock's own actions
-    /// (new console, show or hide idle connections, expand and collapse all,
-    /// a console's transaction controls) go here.
+    /// The bar over the dock: its title, then the dock's own actions (new
+    /// console, show or hide idle connections, jump to the tab, expand and
+    /// collapse all; a console's transaction controls go here too).
     fn render_services_toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = *theme(cx);
         div()
@@ -261,6 +271,7 @@ impl Workspace {
                     .text_color(t.text_muted)
                     .child("Services"),
             )
+            .child(self.render_services_actions(cx))
             .into_any_element()
     }
 
@@ -319,7 +330,10 @@ impl Workspace {
             .when_some(row.color, |item, color| item.bg(color.fill()))
             .h(px(layout::chrome(density.row_height())))
             .text_size(px(layout::chrome(layout::TEXT_MD)))
-            .text_color(t.text)
+            .text_color(match row.idle {
+                true => t.text_muted,
+                false => t.text,
+            })
             // A row with no chevron still starts its icon where a sibling's
             // chevron would end, so the labels of one level line up.
             .pl(px(layout::SPACE_SM

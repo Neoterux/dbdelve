@@ -24,7 +24,8 @@ pub(crate) struct Listed {
     /// What the detail pane names it by: the target's label.
     pub(crate) engine: String,
     pub(crate) color: Option<ConnectionColor>,
-    /// Whether it has a live session. Only those are listed.
+    /// Whether it has a live session. Only those are listed, unless the dock
+    /// shows idle connections too.
     pub(crate) connected: bool,
     /// Its open query tabs, in strip order.
     pub(crate) consoles: Vec<Console>,
@@ -54,12 +55,26 @@ pub(crate) enum NodeId {
     },
 }
 
+impl NodeId {
+    /// The connection a node belongs to: itself, or a console's. What New
+    /// Console opens its tab on.
+    pub(crate) fn profile(&self) -> Option<&str> {
+        match self {
+            NodeId::Connection(profile) | NodeId::Console { profile, .. } => Some(profile),
+            NodeId::Root | NodeId::Group(_) => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Node {
     pub(crate) id: NodeId,
     pub(crate) label: String,
     /// The connection's colour, on its own row and its consoles'.
     pub(crate) color: Option<ConnectionColor>,
+    /// A connection with no live session, listed for its open tabs, and
+    /// those tabs: drawn dimmed.
+    pub(crate) idle: bool,
     pub(crate) children: Vec<Node>,
 }
 
@@ -71,6 +86,19 @@ impl Node {
         }
         self.children.iter().find_map(|child| child.find(id))
     }
+
+    /// The nodes from the root down to `id`'s parent, or `None` when `id` is
+    /// not in the tree.
+    pub(crate) fn ancestors(&self, id: &NodeId) -> Option<Vec<NodeId>> {
+        if self.id == *id {
+            return Some(Vec::new());
+        }
+        self.children.iter().find_map(|child| {
+            let mut path = child.ancestors(id)?;
+            path.insert(0, self.id.clone());
+            Some(path)
+        })
+    }
 }
 
 /// The whole tree: the root, then the groups as the sidebar draws them (No
@@ -78,13 +106,17 @@ impl Node {
 /// connections hang from the root itself), then each connected connection in
 /// the order the profiles are kept, then its consoles. A group with nothing
 /// connected in it is left out: the dock lists what is running, not what is
-/// configured.
-pub(crate) fn tree(projects: &[StoredProject], listed: &[Listed]) -> Node {
+/// configured. With `show_idle`, a connection that is not connected but has
+/// tabs open is listed too, marked idle, as DataGrip's eye toggle lists them.
+pub(crate) fn tree(projects: &[StoredProject], listed: &[Listed], show_idle: bool) -> Node {
     // One bucket per project and the first for the connections in none. A
     // connection a second project also names stays under the first, as it
     // does in the sidebar.
     let mut buckets: Vec<Vec<Node>> = vec![Vec::new(); projects.len() + 1];
-    for connection in listed.iter().filter(|connection| connection.connected) {
+    let shown = |connection: &&Listed| {
+        connection.connected || (show_idle && !connection.consoles.is_empty())
+    };
+    for connection in listed.iter().filter(shown) {
         let bucket = projects
             .iter()
             .position(|project| project.connections.contains(&connection.id))
@@ -107,6 +139,7 @@ pub(crate) fn tree(projects: &[StoredProject], listed: &[Listed]) -> Node {
                 id: NodeId::Group(name),
                 label,
                 color: None,
+                idle: false,
                 children: members,
             })
             .collect()
@@ -115,15 +148,18 @@ pub(crate) fn tree(projects: &[StoredProject], listed: &[Listed]) -> Node {
         id: NodeId::Root,
         label: ROOT_LABEL.to_string(),
         color: None,
+        idle: false,
         children,
     }
 }
 
 fn connection_node(connection: &Listed) -> Node {
+    let idle = !connection.connected;
     Node {
         id: NodeId::Connection(connection.id.clone()),
         label: connection.name.clone(),
         color: connection.color,
+        idle,
         children: connection
             .consoles
             .iter()
@@ -134,6 +170,7 @@ fn connection_node(connection: &Listed) -> Node {
                 },
                 label: console.title.clone(),
                 color: connection.color,
+                idle,
                 children: Vec::new(),
             })
             .collect(),
@@ -147,6 +184,7 @@ pub(crate) struct Row {
     pub(crate) label: String,
     pub(crate) depth: usize,
     pub(crate) color: Option<ConnectionColor>,
+    pub(crate) idle: bool,
     /// `None` for a row with nothing under it, which draws no chevron.
     pub(crate) expanded: Option<bool>,
 }
@@ -167,12 +205,34 @@ fn push_rows(node: &Node, depth: usize, collapsed: &HashSet<NodeId>, rows: &mut 
         label: node.label.clone(),
         depth,
         color: node.color,
+        idle: node.idle,
         expanded: (!node.children.is_empty()).then_some(open),
     });
     if open {
         for child in &node.children {
             push_rows(child, depth + 1, collapsed, rows);
         }
+    }
+}
+
+/// Every node Collapse All folds: each one with something under it but the
+/// root, so the dock comes down to its groups (or, with no project, its
+/// connections) rather than to a single row.
+pub(crate) fn foldable(root: &Node) -> HashSet<NodeId> {
+    let mut folded = HashSet::new();
+    for child in &root.children {
+        push_foldable(child, &mut folded);
+    }
+    folded
+}
+
+fn push_foldable(node: &Node, folded: &mut HashSet<NodeId>) {
+    if node.children.is_empty() {
+        return;
+    }
+    folded.insert(node.id.clone());
+    for child in &node.children {
+        push_foldable(child, folded);
     }
 }
 
@@ -222,7 +282,7 @@ mod tests {
 
     #[test]
     fn connections_hang_from_the_root_while_there_is_no_project() {
-        let root = tree(&[], &[listed("a", true, &[(0, "New Query")])]);
+        let root = tree(&[], &[listed("a", true, &[(0, "New Query")])], false);
         assert_eq!(
             labels(&rows(&root, &HashSet::new())),
             [(0, ROOT_LABEL), (1, "A"), (2, "New Query")]
@@ -237,6 +297,7 @@ mod tests {
                 listed("idle", false, &[(0, "New Query")]),
                 listed("live", true, &[]),
             ],
+            false,
         );
         assert_eq!(
             labels(&rows(&root, &HashSet::new())),
@@ -262,6 +323,7 @@ mod tests {
                 listed("d", false, &[]),
                 listed("e", true, &[]),
             ],
+            false,
         );
         assert_eq!(
             labels(&rows(&root, &HashSet::new())),
@@ -283,7 +345,7 @@ mod tests {
 
     #[test]
     fn no_project_is_left_out_when_every_live_connection_has_one() {
-        let root = tree(&[project("Shop", &["a"])], &[listed("a", true, &[])]);
+        let root = tree(&[project("Shop", &["a"])], &[listed("a", true, &[])], false);
         assert_eq!(
             labels(&rows(&root, &HashSet::new())),
             [(0, ROOT_LABEL), (1, "Shop"), (2, "A")]
@@ -295,6 +357,7 @@ mod tests {
         let root = tree(
             &[],
             &[listed("a", true, &[(3, "report.sql"), (0, "New Query")])],
+            false,
         );
         let rows = rows(&root, &HashSet::new());
         assert_eq!(
@@ -312,7 +375,7 @@ mod tests {
     fn a_connections_colour_tints_it_and_its_consoles_and_nothing_else() {
         let mut coloured = listed("a", true, &[(0, "New Query")]);
         coloured.color = Some(ConnectionColor::Red);
-        let root = tree(&[project("P", &["a"])], &[coloured]);
+        let root = tree(&[project("P", &["a"])], &[coloured], false);
         let colours: Vec<_> = rows(&root, &HashSet::new())
             .into_iter()
             .map(|row| row.color)
@@ -330,12 +393,117 @@ mod tests {
 
     #[test]
     fn a_collapsed_node_hides_what_is_under_it_and_says_it_is_folded() {
-        let root = tree(&[], &[listed("a", true, &[(0, "New Query")])]);
+        let root = tree(&[], &[listed("a", true, &[(0, "New Query")])], false);
         let collapsed = HashSet::from([NodeId::Connection("a".into())]);
         let rows = rows(&root, &collapsed);
         assert_eq!(labels(&rows), [(0, ROOT_LABEL), (1, "A")]);
         assert_eq!(rows[1].expanded, Some(false));
         assert_eq!(rows[0].expanded, Some(true));
+    }
+
+    #[test]
+    fn showing_idle_lists_a_disconnected_connection_with_tabs_dimmed() {
+        let listed = [
+            listed("idle", false, &[(0, "New Query")]),
+            listed("empty", false, &[]),
+            listed("live", true, &[(0, "New Query")]),
+        ];
+        let root = tree(&[], &listed, true);
+        let rows = rows(&root, &HashSet::new());
+        assert_eq!(
+            labels(&rows),
+            [
+                (0, ROOT_LABEL),
+                (1, "IDLE"),
+                (2, "New Query"),
+                (1, "LIVE"),
+                (2, "New Query"),
+            ],
+            "one with no tab open has nothing to show, and stays out"
+        );
+        let idle: Vec<bool> = rows.iter().map(|row| row.idle).collect();
+        assert_eq!(idle, [false, true, true, false, false]);
+    }
+
+    #[test]
+    fn showing_idle_keeps_a_group_whose_only_member_is_idle() {
+        let root = tree(
+            &[project("Shop", &["a"])],
+            &[listed("a", false, &[(0, "New Query")])],
+            true,
+        );
+        assert_eq!(
+            labels(&rows(&root, &HashSet::new())),
+            [(0, ROOT_LABEL), (1, "Shop"), (2, "A"), (3, "New Query")]
+        );
+    }
+
+    #[test]
+    fn collapse_all_folds_everything_with_children_but_the_root() {
+        let root = tree(
+            &[project("Shop", &["a"])],
+            &[
+                listed("a", true, &[(0, "New Query")]),
+                listed("b", true, &[]),
+                listed("c", true, &[(1, "report.sql")]),
+            ],
+            false,
+        );
+        let folded = foldable(&root);
+        assert_eq!(
+            folded,
+            HashSet::from([
+                NodeId::Group(None),
+                NodeId::Group(Some("Shop".into())),
+                NodeId::Connection("a".into()),
+                NodeId::Connection("c".into()),
+            ]),
+            "a connection with no console has nothing to fold"
+        );
+        assert_eq!(
+            labels(&rows(&root, &folded)),
+            [(0, ROOT_LABEL), (1, NO_PROJECT), (1, "Shop")]
+        );
+        // Expand All is the empty set: every node open again.
+        assert_eq!(rows(&root, &HashSet::new()).len(), 8);
+    }
+
+    #[test]
+    fn a_nodes_ancestors_run_from_the_root_to_its_parent() {
+        let root = tree(
+            &[project("Shop", &["a"])],
+            &[listed("a", true, &[(0, "New Query")])],
+            false,
+        );
+        let console = NodeId::Console {
+            profile: "a".into(),
+            tab: 0,
+        };
+        assert_eq!(
+            root.ancestors(&console),
+            Some(vec![
+                NodeId::Root,
+                NodeId::Group(Some("Shop".into())),
+                NodeId::Connection("a".into()),
+            ])
+        );
+        assert_eq!(root.ancestors(&NodeId::Root), Some(Vec::new()));
+        assert_eq!(root.ancestors(&NodeId::Connection("gone".into())), None);
+    }
+
+    #[test]
+    fn a_console_and_its_connection_name_the_same_profile() {
+        assert_eq!(NodeId::Connection("a".into()).profile(), Some("a"));
+        assert_eq!(
+            NodeId::Console {
+                profile: "a".into(),
+                tab: 2
+            }
+            .profile(),
+            Some("a")
+        );
+        assert_eq!(NodeId::Root.profile(), None);
+        assert_eq!(NodeId::Group(None).profile(), None);
     }
 
     #[test]

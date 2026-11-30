@@ -250,8 +250,15 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   when a tab or a connection changes. A row only routes into what already
   exists: a console's click is its chip's (`activate_chip`), its Close the
   chip's close, a connection's Disconnect brings it forward and runs
-  Disconnect. Whether it is up, its height and its folds are kept for the
-  session only, as the sidebar's fold is. Nothing in it takes the keyboard.
+  Disconnect. Its toolbar (`workspace/services/toolbar.rs`) routes the same
+  way: + is New Query Here on the selected connection (or console's), and
+  selects the new console; the jump is the console's chip, or a
+  connection's front tab; Expand/Collapse All clear or fill the folds
+  (`services::foldable`, everything but the root); the eye
+  (`ServicesDock::show_idle`, off by default) also lists connections that
+  are not connected but have tabs open, dimmed. Whether it is up, its
+  height, its folds and the eye are kept for the session only, as the
+  sidebar's fold is. Nothing in it takes the keyboard.
 - **The titlebar's project and connection open the palette on Connections**
   (`Workspace::open_connections`, also `SwitchConnection`, no default chord);
   there is no switcher panel of its own. That scope is a tree

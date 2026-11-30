@@ -180,6 +180,11 @@ pub mod icon {
     pub const RESULTS: &str = "icons/panel-bottom.svg";
     /// The Services dock under the editor, and what it lists.
     pub const SERVICES: &str = "icons/server.svg";
+    /// The Services dock's eye: lists idle connections too, and hides them.
+    pub const SHOW_IDLE: &str = "icons/eye.svg";
+    pub const HIDE_IDLE: &str = "icons/eye-off.svg";
+    /// The Services dock's jump to the selected console's tab.
+    pub const JUMP_TO_TAB: &str = "icons/arrow-up-right.svg";
     /// Switches the row panel between reading a row and editing it.
     pub const EDIT: &str = "icons/pencil.svg";
     /// A column header's sort state: which way the server ordered the rows, or
