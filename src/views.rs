@@ -3000,6 +3000,20 @@ fn relation_preview(session: &Session) -> Option<(Option<usize>, usize, bool)> {
     })
 }
 
+/// Whether `query` is a run re-reading rows that stay on screen until it
+/// lands: what `render_running` calls "Refreshing".
+pub(crate) fn refreshing_in_place(
+    query: &QueryState,
+    results: Option<&Entity<TableState<ResultGrid>>>,
+    cx: &App,
+) -> bool {
+    matches!(query, QueryState::Running { .. })
+        && results.is_some_and(|results| {
+            let grid = results.read(cx).delegate();
+            grid.streamed_set().is_none() && grid.fetched_rows() > 0
+        })
+}
+
 /// A run in flight, in the status bar in place of the pager: how long
 /// it has taken, the rows that have streamed in so far, and the way to stop it.
 pub(crate) fn render_running(
@@ -3079,14 +3093,41 @@ pub(crate) fn render_running(
 /// The preview's row limit and pager, in the status bar: what the
 /// relation's rows were asked for, and the way to the ones after them. `None`
 /// where there are no rows to page.
+///
+/// `busy` while an auto-refresh re-reads the rows on screen: the limit and
+/// pager stay where they are, dimmed and inert until the new rows land,
+/// rather than giving way to a run line for every tick.
 pub(crate) fn render_paging(
     profile: &Profile,
     custom_limit: Option<&(LimitTarget, Entity<InputState>)>,
+    busy: bool,
     cx: &mut Context<Workspace>,
 ) -> Option<AnyElement> {
     let t = *theme(cx);
     let session = &profile.session;
-    let preview = relation_preview(session);
+    // Mid-refresh the run has no count yet, so whether the page was full is
+    // read from the rows it is replacing.
+    let kept_rows = session
+        .active_results()
+        .filter(|_| busy)
+        .map(|results| results.read(cx).delegate().fetched_rows());
+    let preview = relation_preview(session).map(|(limit, offset, full_page)| {
+        let kept_full = kept_rows
+            .zip(limit)
+            .is_some_and(|(rows, limit)| rows >= limit);
+        (limit, offset, full_page || kept_full)
+    });
+    let inert = |controls: AnyElement| -> AnyElement {
+        match busy {
+            false => controls,
+            true => div()
+                .relative()
+                .opacity(0.5)
+                .child(controls)
+                .child(div().absolute().inset_0().occlude())
+                .into_any_element(),
+        }
+    };
     let row_limit = preview.map(|(limit, _, _)| {
         let target = LimitTarget::Relation(session.active_object().map_or(0, |tab| tab.id));
         let editing = custom_limit
@@ -3097,7 +3138,7 @@ pub(crate) fn render_paging(
             .flex()
             .items_center()
             .gap(px(layout::SPACE_XS))
-            .child(row_limit_menu(target, limit, editing, t))
+            .child(inert(row_limit_menu(target, limit, editing, t)))
             .child(auto_refresh_menu(
                 "relation-auto-refresh",
                 Workspace::auto_refresh_state(session),
@@ -3183,7 +3224,7 @@ pub(crate) fn render_paging(
             .items_center()
             .gap(px(layout::SPACE_MD))
             .children(row_limit)
-            .children(pager)
+            .children(pager.map(|pager| inert(pager.into_any_element())))
             .into_any_element()
     })
 }

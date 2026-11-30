@@ -194,7 +194,10 @@ impl Workspace {
                     );
                     return Tick::Skipped;
                 }
-                self.execute_sql(sql, tab, cx);
+                // Keeping the rows on screen until the new ones land, as a
+                // table's refresh does: a tick that blanks the grid for a
+                // spinner every few seconds is not a refresh to read through.
+                self.execute_and_then(sql, tab, None, true, None, cx);
                 Tick::Refreshed
             }
         }

@@ -32594,6 +32594,39 @@ fn a_query_tabs_auto_refresh_runs_its_read_again(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_query_tabs_auto_refresh_keeps_its_rows_on_screen_while_it_runs(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        use super::auto_refresh::Tick;
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        run_in_front(&workspace, cx, "select * from birds");
+        set_auto_refresh(&workspace, cx, Some(5));
+        add_bird_on_disk(3);
+
+        // The tick, caught before its result lands.
+        let tick = workspace.update(cx, |workspace, cx| {
+            let profile = workspace.profile().expect("a profile");
+            let (id, tab) = (profile.id.clone(), profile.session.active);
+            workspace.auto_refresh_tick(&id, tab, cx)
+        });
+        assert_eq!(tick, Tick::Refreshed);
+        let refreshing = workspace.read_with(cx, |workspace, cx| {
+            let session = &workspace.profile().expect("a profile").session;
+            let query = session.active_query().expect("a query in front");
+            crate::views::refreshing_in_place(query, session.active_results(), cx)
+        });
+        assert!(
+            refreshing,
+            "the run re-reads the rows on screen rather than blanking the grid"
+        );
+        assert_eq!(rows_in_front(&workspace, cx), 2);
+
+        settle(cx);
+        assert_eq!(rows_in_front(&workspace, cx), 3);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn a_query_tabs_auto_refresh_pauses_rather_than_write_again(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         use super::auto_refresh::Tick;

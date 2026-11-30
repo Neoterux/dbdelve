@@ -2184,18 +2184,29 @@ impl Render for Workspace {
         // in turn can be showing a statement that finished while the next one
         // runs. Run at once, the slot only holds the run open, and each
         // statement streams into its own entry, so the one in front is read.
-        let running = match profile.session.active_query_tab() {
+        let (run_state, run_results) = match profile.session.active_query_tab() {
             Some(tab) if tab.queue.as_ref().is_some_and(|queue| queue.at_once()) => {
                 let (state, results) = tab.shown();
-                views::render_running(state, Some(results), cx)
+                (Some(state), Some(results))
             }
-            Some(tab) => views::render_running(&tab.query, Some(&tab.results), cx),
-            None => profile.session.active_query().and_then(|query| {
-                views::render_running(query, profile.session.active_results(), cx)
-            }),
+            Some(tab) => (Some(&tab.query), Some(&tab.results)),
+            None => (
+                profile.session.active_query(),
+                profile.session.active_results(),
+            ),
         };
-        let paging =
-            running.or_else(|| views::render_paging(profile, self.custom_limit.as_ref(), cx));
+        // An auto-refresh re-reading rows that stay on screen says nothing:
+        // a run line flashing in for every tick, and the pager going and
+        // coming back with it, is noise. The pager stays, inert until it lands.
+        let quiet_refresh = Workspace::auto_refresh_state(&profile.session)
+            .is_some_and(|(_, paused)| !paused)
+            && run_state.is_some_and(|state| views::refreshing_in_place(state, run_results, cx));
+        let running = run_state
+            .filter(|_| !quiet_refresh)
+            .and_then(|state| views::render_running(state, run_results, cx));
+        let paging = running.or_else(|| {
+            views::render_paging(profile, self.custom_limit.as_ref(), quiet_refresh, cx)
+        });
         let view_sorting = views::render_view_sorting(profile, cx);
         let edit_mode = views::render_edit_mode(profile, cx);
         let apply_label = views::apply_label(views::view_edit_mode(profile));
