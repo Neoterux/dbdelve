@@ -462,6 +462,7 @@ pub enum Command {
     PickFont(FontSlot),
     SetFont(FontSlot, String),
     ToggleSidebar,
+    ToggleServices,
     FocusSidebar,
     CollapseAllSchemas,
     ExpandAllSchemas,
@@ -4752,6 +4753,15 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
     ));
     items.push(bound(
         command(
+            "Toggle services",
+            icon::SERVICES,
+            Command::ToggleServices,
+            WINDOW,
+        ),
+        "toggle_services",
+    ));
+    items.push(bound(
+        command(
             "Focus sidebar",
             icon::SIDEBAR,
             Command::FocusSidebar,
@@ -4861,6 +4871,7 @@ fn beside_import(command: &Command) -> bool {
             | Command::PickFont(_)
             | Command::OpenSettings
             | Command::ToggleSidebar
+            | Command::ToggleServices
             | Command::CollapseAllSchemas
             | Command::ExpandAllSchemas
             | Command::CycleMode

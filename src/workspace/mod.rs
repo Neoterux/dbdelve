@@ -28,6 +28,7 @@ mod profiles;
 mod projects;
 mod queries;
 mod query_move;
+mod services;
 mod sidebar;
 mod stable_import;
 mod tabs;
@@ -368,6 +369,8 @@ pub(crate) struct Workspace {
     /// Whether the explorer column is folded away. Not persisted: a hidden
     /// sidebar is a thing done for the next minute, not a preference.
     pub(crate) sidebar_hidden: bool,
+    /// The Services dock under the editor.
+    pub(crate) services: services::ServicesDock,
     /// Zoom over each font size, as a percentage. Not persisted: the sizes in
     /// Settings are the preference, and a zoom is for the next screen share
     /// or the one wide cell, with ⌘0 the way back.
@@ -626,6 +629,7 @@ impl Workspace {
             palette_from_settings: false,
             rebinding: None,
             sidebar_hidden: false,
+            services: services::ServicesDock::new(cx),
             chrome_zoom: 100,
             editor_zoom: 100,
             grid_zoom: 100,
@@ -2795,8 +2799,9 @@ impl Render for Workspace {
         self.tab_strip.shift.drive(window);
         // With the sidebar folded there is nothing to split, and a split with
         // one panel still paints the handle it no longer divides anything with.
+        let content = self.with_services(content.into_any_element(), cx);
         let main_pane = if self.sidebar_hidden {
-            content.into_any_element()
+            content
         } else {
             h_resizable("workspace-shell-split")
                 .with_state(&self.shell_split)
@@ -2886,6 +2891,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::switch_connection))
             .on_action(cx.listener(Self::disconnect))
             .on_action(cx.listener(Self::toggle_sidebar))
+            .on_action(cx.listener(Self::toggle_services))
             .on_action(cx.listener(Self::focus_sidebar))
             .on_action(cx.listener(Self::collapse_all_schemas))
             .on_action(cx.listener(Self::expand_all_schemas))

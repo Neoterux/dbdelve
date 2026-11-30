@@ -241,6 +241,17 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   drag, because the strip's bounds and glide are keyed by `TabKey`, which is
   per connection (`ponytail:` in `render_tab_strip`: key them by connection and
   tab to lift it); another connection's chip is reordered after a click.
+- **The Services dock lists what is running** (`Toggle Services`,
+  `secondary-k s`; `workspace/services.rs`), under the tab's surface: a tree
+  of the connected connections, grouped as the sidebar groups them, each over
+  its query tabs (its consoles) by their chips' names, and a detail pane for
+  the selected row. The tree is `services::tree`, a pure function of the
+  profiles rebuilt every frame the dock is up, so nothing has to rebuild it
+  when a tab or a connection changes. A row only routes into what already
+  exists: a console's click is its chip's (`activate_chip`), its Close the
+  chip's close, a connection's Disconnect brings it forward and runs
+  Disconnect. Whether it is up, its height and its folds are kept for the
+  session only, as the sidebar's fold is. Nothing in it takes the keyboard.
 - **The titlebar's project and connection open the palette on Connections**
   (`Workspace::open_connections`, also `SwitchConnection`, no default chord);
   there is no switcher panel of its own. That scope is a tree

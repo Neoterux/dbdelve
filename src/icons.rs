@@ -30,7 +30,7 @@ const PIN_FILLED_DATA: IconData = IconData {
     ..*icondata_lu::LuPin
 };
 
-const ICONS: [(&str, &IconData); 92] = [
+const ICONS: [(&str, &IconData); 93] = [
     ("icons/git-fork.svg", icondata_lu::LuGitFork),
     ("icons/chevron-down.svg", icondata_lu::LuChevronDown),
     ("icons/chevron-right.svg", icondata_lu::LuChevronRight),
@@ -84,6 +84,7 @@ const ICONS: [(&str, &IconData); 92] = [
     ("icons/panel-left.svg", icondata_lu::LuPanelLeft),
     ("icons/panel-right.svg", icondata_lu::LuPanelRight),
     ("icons/panel-bottom.svg", icondata_lu::LuPanelBottom),
+    ("icons/server.svg", icondata_lu::LuServer),
     ("icons/copy.svg", icondata_lu::LuCopy),
     ("icons/type.svg", icondata_lu::LuType),
     ("icons/arrow-up-right.svg", icondata_lu::LuArrowUpRight),
@@ -177,6 +178,8 @@ pub mod icon {
     pub const ROW_PANEL: &str = "icons/panel-right.svg";
     /// Hides the results pane under a query's editor, and brings it back.
     pub const RESULTS: &str = "icons/panel-bottom.svg";
+    /// The Services dock under the editor, and what it lists.
+    pub const SERVICES: &str = "icons/server.svg";
     /// Switches the row panel between reading a row and editing it.
     pub const EDIT: &str = "icons/pencil.svg";
     /// A column header's sort state: which way the server ordered the rows, or

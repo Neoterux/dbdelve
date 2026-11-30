@@ -252,6 +252,7 @@ actions!(
         CloseTab,
         CloseAllTabs,
         ToggleSidebar,
+        ToggleServices,
         ToggleResults,
         ToggleRowPanel,
         ToggleRowEdit,

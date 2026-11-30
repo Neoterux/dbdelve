@@ -45,8 +45,8 @@ use crate::{
         ShowEditor, ShowMessages, ShowReferences, SortActiveColumn, SubmitConnection,
         SwitchConnection, TickDialogBox, ToggleAutoCommit, ToggleComment, ToggleNextJoin,
         TogglePinColumn, ToggleResults, ToggleResultsFocus, ToggleRowEdit, ToggleRowPanel,
-        ToggleSidebar, ToggleStructure, UsersListFirst, UsersListLast, UsersListNext,
-        UsersListPrevious, ZoomEditorIn, ZoomEditorOut,
+        ToggleServices, ToggleSidebar, ToggleStructure, UsersListFirst, UsersListLast,
+        UsersListNext, UsersListPrevious, ZoomEditorIn, ZoomEditorOut,
     },
     db::ExplainMode,
     export::RowsAs,
@@ -239,6 +239,9 @@ registry! {
     ("previous_dialog_button", "Dialog: Previous Button", Some("Dialog"), ["left", "shift-tab"], PreviousDialogButton),
     ("next_dialog_button", "Dialog: Next Button", Some("Dialog"), ["right", "tab"], NextDialogButton),
     ("toggle_sidebar", "Toggle Sidebar", None, ["secondary-shift-s"], ToggleSidebar),
+    // In the `secondary-k` family the other panes' focus chords use, since a
+    // single chord left free on every platform would be one nobody guesses.
+    ("toggle_services", "Toggle Services", None, ["secondary-k s"], ToggleServices),
     // The chord VS Code folds its bottom panel with.
     ("toggle_results", "Toggle Results", None, ["secondary-j"], ToggleResults),
     ("toggle_row_panel", "Toggle Row Panel", None, ["secondary-shift-i"], ToggleRowPanel),

@@ -32473,3 +32473,95 @@ fn select_database_keeps_a_catalog_listing_every_database_and_reads_the_one_move
         quit(workspace, cx);
     });
 }
+
+#[gpui::test]
+fn the_services_dock_lists_the_consoles_and_a_click_on_one_brings_its_tab_forward(
+    cx: &mut TestAppContext,
+) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        assert!(
+            cx.debug_bounds("services-dock").is_none(),
+            "the dock starts put away"
+        );
+
+        cx.simulate_keystrokes("secondary-k s");
+        settle(cx);
+        assert!(cx.debug_bounds("services-dock").is_some());
+        assert!(cx.debug_bounds("services-toolbar").is_some());
+        assert!(cx.debug_bounds("services-connection-e2e").is_some());
+
+        let first = workspace.read_with(cx, |workspace, _| {
+            workspace.profile().unwrap().session.active
+        });
+        cx.simulate_keystrokes("secondary-t");
+        settle(cx);
+        let second = workspace.read_with(cx, |workspace, _| {
+            workspace.profile().unwrap().session.active
+        });
+        assert_ne!(first, second);
+        let Tab::Query(first_id) = first else {
+            panic!("the saved profile opens on a query tab");
+        };
+        let Tab::Query(second_id) = second else {
+            panic!("a new query tab is a query tab");
+        };
+        assert!(
+            cx.debug_bounds(format!("services-console-e2e-{second_id}").leak())
+                .is_some(),
+            "a tab opened while the dock is up is listed at once"
+        );
+
+        click_selector(cx, format!("services-console-e2e-{first_id}").leak());
+        workspace.read_with(cx, |workspace, _| {
+            assert_eq!(workspace.profile().unwrap().session.active, first);
+            assert_eq!(
+                workspace.services.selected,
+                Some(crate::services::NodeId::Console {
+                    profile: "e2e".into(),
+                    tab: first_id,
+                })
+            );
+        });
+
+        // Folding the connection hides its consoles and keeps the dock.
+        click_selector(cx, "services-fold-services-connection-e2e");
+        assert!(
+            cx.debug_bounds(format!("services-console-e2e-{first_id}").leak())
+                .is_none()
+        );
+        assert!(cx.debug_bounds("services-connection-e2e").is_some());
+
+        cx.simulate_keystrokes("secondary-k s");
+        settle(cx);
+        assert!(cx.debug_bounds("services-dock").is_none());
+
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_click_on_a_connection_in_the_services_dock_selects_it_and_moves_no_tab(
+    cx: &mut TestAppContext,
+) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_keystrokes("secondary-k s");
+        settle(cx);
+        assert!(cx.debug_bounds("services-detail").is_some());
+        let before = workspace.read_with(cx, |workspace, _| {
+            workspace.profile().unwrap().session.active
+        });
+
+        click_selector(cx, "services-connection-e2e");
+        workspace.read_with(cx, |workspace, _| {
+            assert_eq!(
+                workspace.services.selected,
+                Some(crate::services::NodeId::Connection("e2e".into()))
+            );
+            assert_eq!(workspace.profile().unwrap().session.active, before);
+        });
+
+        quit(workspace, cx);
+    });
+}

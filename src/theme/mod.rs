@@ -118,6 +118,12 @@ pub mod layout {
     pub const SIDEBAR_DEFAULT_WIDTH: f32 = 220.0;
     pub const SIDEBAR_MIN_WIDTH: f32 = 180.0;
     pub const SIDEBAR_MAX_WIDTH: f32 = 480.0;
+    /// The Services dock under the editor, and its tree's share of it.
+    pub const SERVICES_DEFAULT_HEIGHT: f32 = 240.0;
+    pub const SERVICES_MIN_HEIGHT: f32 = 120.0;
+    pub const SERVICES_MAX_HEIGHT: f32 = 640.0;
+    pub const SERVICES_TREE_WIDTH: f32 = 300.0;
+    pub const SERVICES_TREE_MIN_WIDTH: f32 = 180.0;
     pub const DIALOG_WIDTH: f32 = 420.0;
     /// The least the Show Grants dialog can be dragged down to: wide enough
     /// for its title, filter and Close beside each other, tall enough for the
