@@ -451,6 +451,12 @@ impl Workspace {
         };
         if !selection.is_empty() {
             let engine = self.engine();
+            // A `\c` or `\i` in a psql script changes what it does, and
+            // DBDelve cannot; the rest of psql's commands are left out.
+            if let Err(message) = sql::psql_refusal(engine, &text[selection.clone()]) {
+                self.refuse_run(tab, message, cx);
+                return;
+            }
             let statements = sql::queued_statements(engine, &text, Some(selection.clone()));
             // SQL Server's unit is the batch, so `SELECT 1; SELECT 2` is one
             // submission whose sets arrive in turn. Plain reads go out a
@@ -4334,6 +4340,21 @@ impl Workspace {
 
         if !selection.is_empty() {
             let selected = &sql[selection.clone()];
+            // A selection is sent as it is, but a psql command in it is not
+            // SQL: what is sent is the statement around it.
+            if !sql::psql_commands(engine, selected).is_empty() {
+                if let Err(message) = sql::psql_refusal(engine, selected) {
+                    return Some(Err(message));
+                }
+                return match Buffer::for_engine(engine, selected).statements() {
+                    [] => None,
+                    [only] => Some(Ok((
+                        selection.start + only.start,
+                        selected[only.clone()].to_string(),
+                    ))),
+                    _ => Some(Ok((selection.start, selected.to_string()))),
+                };
+            }
             return match sql::one_batch(engine, selected) {
                 Ok(batch) if batch.trim().is_empty() => None,
                 // Past the empty case, `one_batch` hands back a slice of the

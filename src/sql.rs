@@ -2734,6 +2734,81 @@ fn trim_range(sql: &str, range: Range<usize>) -> Option<Range<usize>> {
     (!trimmed.is_empty()).then_some(trimmed)
 }
 
+/// The inside of a `$$` or `$tag$` quoted body, between its markers.
+fn dollar_interior(text: &str) -> Option<Range<usize>> {
+    let tag = 2 + text.get(1..)?.find('$')?;
+    (text.len() >= 2 * tag).then(|| tag..text.len() - tag)
+}
+
+/// A line psql reads itself rather than sending: `\set`, `\c`, `\i`…
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct PsqlCommand {
+    /// From its `\` to the end of its line, the newline left out.
+    pub(crate) line: Range<usize>,
+    /// What follows the `\`, as `set` in `\set`.
+    pub(crate) name: String,
+}
+
+/// The psql commands that only set how psql itself behaves or what it prints.
+/// Left out, the script does what it said: DBDelve already stops a run at its
+/// first failure and asks, which is what `\set ON_ERROR_STOP on` is for.
+const PSQL_SETTINGS: [&str; 9] = [
+    "set", "unset", "pset", "timing", "echo", "qecho", "warn", "x", "encoding",
+];
+
+/// psql's commands in `sql`, on an engine whose scripts are psql's: a `\` that
+/// starts a line, outside any string, quoted name, comment or `$$` body.
+pub(crate) fn psql_commands(engine: Engine, sql: &str) -> Vec<PsqlCommand> {
+    if engine.spec().sql.parser_dialect != ParserDialect::PostgreSql || !sql.contains('\\') {
+        return Vec::new();
+    }
+    let Some(dialect) = dialect(engine) else {
+        return Vec::new();
+    };
+    let (tokens, _) = located_prefix(dialect.as_ref(), sql);
+    let mut found = Vec::new();
+    let mut tokens = tokens.into_iter().peekable();
+    while let Some((token, range)) = tokens.next() {
+        if token != Token::Backslash {
+            continue;
+        }
+        let line_start = sql[..range.start].rfind('\n').map_or(0, |at| at + 1);
+        if !sql[line_start..range.start].trim().is_empty() {
+            continue;
+        }
+        let line_end = sql[range.start..]
+            .find('\n')
+            .map_or(sql.len(), |at| range.start + at);
+        let name = match tokens.peek() {
+            Some((Token::Word(word), next)) if next.start == range.end => word.value.clone(),
+            _ => String::new(),
+        };
+        while tokens.next_if(|(_, next)| next.start < line_end).is_some() {}
+        found.push(PsqlCommand {
+            line: range.start..line_end,
+            name,
+        });
+    }
+    found
+}
+
+/// Refused when `sql` holds a psql command that changes what the script does
+/// -- `\c` another database, `\i` another file -- which DBDelve cannot do and
+/// must not quietly leave out. Those that only set up psql are left out.
+pub(crate) fn psql_refusal(engine: Engine, sql: &str) -> Result<(), String> {
+    match psql_commands(engine, sql)
+        .into_iter()
+        .find(|command| !PSQL_SETTINGS.contains(&command.name.as_str()))
+    {
+        Some(command) => Err(format!(
+            "\\{} is a psql command, not SQL, and DBDelve runs SQL only. Remove it, or run \
+             the script with psql.",
+            command.name
+        )),
+        None => Ok(()),
+    }
+}
+
 /// `sql` blanked, byte for byte, wherever the engine's tokenizer reads a
 /// comment or a string the grammar would read otherwise: a `#` or `//`
 /// comment, and the inside of a literal or quoted name holding a backslash.
@@ -2763,6 +2838,13 @@ fn as_grammar_reads(engine: Engine, sql: &str) -> Cow<'_, str> {
                 range
             }
             Token::Whitespace(_) => continue,
+            // A `$$` body's `;`s separate nothing, and the grammar does not
+            // know every statement that carries one: it cut `DO $$ … $$` at
+            // the first of them.
+            Token::DollarQuotedString(_) => match dollar_interior(text) {
+                Some(inside) => range.start + inside.start..range.start + inside.end,
+                None => continue,
+            },
             _ if text.contains('\\') => match quoted_interior(text) {
                 Some(inside) => range.start + inside.start..range.start + inside.end,
                 None => continue,
@@ -2775,6 +2857,12 @@ fn as_grammar_reads(engine: Engine, sql: &str) -> Cow<'_, str> {
                 *byte = b' ';
             }
         }
+    }
+    // psql's own commands are psql's, never a statement's: blanked, they
+    // fall between statements and are never sent.
+    for command in psql_commands(engine, sql) {
+        let bytes = masked.get_or_insert_with(|| sql.as_bytes().to_vec());
+        bytes[command.line].fill(b' ');
     }
     // Every byte of a span is overwritten, continuation bytes included, and
     // spans begin and end on characters, so what is left is still UTF-8.
@@ -7697,6 +7785,77 @@ mod tests {
                 "{unreadable}"
             );
         }
+    }
+
+    fn postgres_units(sql: &str) -> Vec<&str> {
+        queued_statements(Engine::Postgres, sql, None)
+            .into_iter()
+            .map(|range| &sql[range])
+            .collect()
+    }
+
+    #[test]
+    fn a_psql_script_runs_its_statements_and_leaves_its_settings_out() {
+        let sql = "\\set ON_ERROR_STOP on\n\nbegin;\n\ndo $$\nbegin\n    \
+                   if to_regtype('cxp.valor_t') is null then\n        \
+                   raise exception 'Falta el dominio; cxp.valor_t';\n    end if;\nend;\n$$;\n\n\
+                   create table if not exists t (\n    serie char(3) check (serie ~ '^[0-9]{3}$')\n);\n\n\
+                   comment on table t is 'Una; dos.';\n\ncommit;\n";
+        // The transaction block is one statement (`a_transaction_block_runs_as_one_statement`),
+        // its `DO` body whole inside it, and the `\set` line left out.
+        let start = sql.find("begin;").expect("the script begins a transaction");
+        let end = sql.rfind("commit").expect("and commits it") + "commit".len();
+        assert_eq!(postgres_units(sql), [&sql[start..end]]);
+        assert_eq!(psql_refusal(Engine::Postgres, sql), Ok(()));
+    }
+
+    #[test]
+    fn a_do_block_is_one_statement_however_many_semicolons_it_holds() {
+        let sql = "do $body$\nbegin\n  perform 1;\n  perform 2;\nend;\n$body$;\nselect 2;";
+        assert_eq!(
+            postgres_units(sql),
+            [
+                "do $body$\nbegin\n  perform 1;\n  perform 2;\nend;\n$body$",
+                "select 2"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_psql_command_that_changes_the_script_is_refused_by_name() {
+        let sql = "\\set ON_ERROR_STOP on\n\\c other\ncreate table t (id int);";
+        let refused = psql_refusal(Engine::Postgres, sql).expect_err("\\c is refused");
+        assert!(refused.starts_with("\\c is a psql command"), "{refused}");
+        assert_eq!(postgres_units(sql), ["create table t (id int)"]);
+        // A selection of a setting and one statement sends the statement.
+        let selected = "\\set ON_ERROR_STOP on\nselect 1;";
+        let statements = Buffer::for_engine(Engine::Postgres, selected);
+        assert_eq!(
+            statements
+                .statements()
+                .iter()
+                .map(|range| &selected[range.clone()])
+                .collect::<Vec<_>>(),
+            ["select 1"]
+        );
+    }
+
+    #[test]
+    fn a_backslash_in_a_string_or_a_body_is_not_a_psql_command() {
+        for sql in [
+            "select '\n\\c other';",
+            "select $$\n\\c other\n$$;",
+            "select 1 -- \\c other\n;",
+            "select 1; \\c other",
+        ] {
+            let found: Vec<_> = psql_commands(Engine::Postgres, sql)
+                .into_iter()
+                .map(|command| command.name)
+                .collect();
+            assert!(found.is_empty(), "{sql:?}: {found:?}");
+        }
+        // Only psql reads them: elsewhere a backslash line is the server's to judge.
+        assert!(psql_commands(Engine::MySql, "\\c other\nselect 1;").is_empty());
     }
 
     #[test]
