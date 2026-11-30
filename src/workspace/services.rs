@@ -112,7 +112,12 @@ impl Workspace {
                                 model::unsaved_label(unsaved.iter().position(|id| *id == tab.id)?)
                             }
                         };
-                        Some(model::Console { tab: tab.id, title })
+                        Some(model::Console {
+                            tab: tab.id,
+                            title,
+                            bound: tab.binding.as_ref().map(|bound| bound.database.clone()),
+                            in_transaction: profile.transaction_open_for(Tab::Query(tab.id)),
+                        })
                     })
                     .collect();
                 model::Listed {
@@ -122,6 +127,13 @@ impl Workspace {
                     color: profile.color,
                     connected: matches!(profile.state, ProfileState::Connected(_)),
                     consoles,
+                    tx: model::Tx {
+                        supported: profile.config.engine().begins_transaction().is_some(),
+                        auto_commit: profile.auto_commit,
+                        open: profile.in_transaction,
+                        failed: profile.transaction_failed(),
+                    },
+                    in_transaction: profile.any_transaction_open(),
                 }
             })
             .collect()
@@ -272,6 +284,8 @@ impl Workspace {
                     .child("Services"),
             )
             .child(self.render_services_actions(cx))
+            .child(div().flex_1())
+            .child(self.render_services_tx(cx))
             .into_any_element()
     }
 
@@ -287,6 +301,9 @@ impl Workspace {
         let workspace = cx.entity().downgrade();
         let is_selected = selected.is_some_and(|node| node.id == row.id);
         let name = selector(&row.id);
+        let marker = row
+            .in_transaction
+            .then(|| super::services_tx::tx_marker(t, format!("services-tx-marker-{name}")));
         let lead = self.service_icon(&row.id, row.color, t);
         let chevron = row.expanded.map(|open| {
             let (fold, id) = (workspace.clone(), row.id.clone());
@@ -360,6 +377,7 @@ impl Workspace {
                             .whitespace_nowrap()
                             .child(row.label),
                     )
+                    .children(marker)
                     .children(status.map(|status| status_dot(t, status))),
             )
             .on_click(move |_, window, cx| {

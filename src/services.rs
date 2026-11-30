@@ -29,6 +29,12 @@ pub(crate) struct Listed {
     pub(crate) connected: bool,
     /// Its open query tabs, in strip order.
     pub(crate) consoles: Vec<Console>,
+    /// Its own session's transaction, as the Tx control reads it.
+    pub(crate) tx: Tx,
+    /// Whether a transaction of the user's is open on any of its sessions,
+    /// its own or one bound to another database
+    /// (`Profile::any_transaction_open`): what its row is marked by.
+    pub(crate) in_transaction: bool,
 }
 
 /// An open query tab, by its id and the name its chip shows.
@@ -36,6 +42,115 @@ pub(crate) struct Listed {
 pub(crate) struct Console {
     pub(crate) tab: u64,
     pub(crate) title: String,
+    /// The database it is bound to, whose session auto-commits and is no
+    /// transaction of the connection's (`QueryTab::binding`).
+    pub(crate) bound: Option<String>,
+    /// Whether a transaction is open on the session it runs on
+    /// (`Profile::transaction_open_for`): every unbound console of a
+    /// connection shares its session, so they are all marked together.
+    pub(crate) in_transaction: bool,
+}
+
+/// A connection's own transaction state: what `views::render_transaction`
+/// reads off the profile in front, read off every profile.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Tx {
+    /// Whether the engine has a transaction for the user to drive
+    /// (`Engine::begins_transaction`).
+    pub(crate) supported: bool,
+    pub(crate) auto_commit: bool,
+    /// Whether a transaction is open on its own session.
+    pub(crate) open: bool,
+    /// Whether that transaction failed and can only be rolled back.
+    pub(crate) failed: bool,
+}
+
+/// What the dock's Tx control can do for the selected row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TxControl {
+    /// Nothing selected, or a group or the root: drawn, and dead.
+    Idle,
+    /// A connection or console with no transaction to drive, and why.
+    Unavailable(String),
+    /// The connection's own transaction, driven from `console` when a
+    /// console is selected and from whichever tab is in front otherwise.
+    Ready {
+        profile: String,
+        console: Option<u64>,
+        tx: Tx,
+    },
+}
+
+impl TxControl {
+    pub(crate) fn tx(&self) -> Option<Tx> {
+        match self {
+            Self::Ready { tx, .. } => Some(*tx),
+            _ => None,
+        }
+    }
+
+    /// Whether Toggle Auto-commit has something to switch.
+    pub(crate) fn can_toggle(&self) -> bool {
+        matches!(self, Self::Ready { .. })
+    }
+
+    /// Whether Commit would be sent: a transaction is open and has not
+    /// failed, since a failed one's `COMMIT` rolls it back.
+    pub(crate) fn can_commit(&self) -> bool {
+        self.tx().is_some_and(|tx| tx.open && !tx.failed)
+    }
+
+    /// Whether Roll Back would be sent: a transaction is open.
+    pub(crate) fn can_roll_back(&self) -> bool {
+        self.tx().is_some_and(|tx| tx.open)
+    }
+
+    /// Why the control is dead, for its tooltip.
+    pub(crate) fn reason(&self) -> Option<&str> {
+        match self {
+            Self::Idle => Some("Select a connection or a console"),
+            Self::Unavailable(why) => Some(why),
+            Self::Ready { .. } => None,
+        }
+    }
+}
+
+/// The Tx control for `selected`, read off what the tree is told. A bound
+/// console runs on a session of its database's, which auto-commits, so the
+/// connection's transaction is not what it would drive.
+pub(crate) fn tx_control(listed: &[Listed], selected: Option<&NodeId>) -> TxControl {
+    let (profile, console) = match selected {
+        Some(NodeId::Connection(profile)) => (profile, None),
+        Some(NodeId::Console { profile, tab }) => (profile, Some(*tab)),
+        Some(NodeId::Root | NodeId::Group(_)) | None => return TxControl::Idle,
+    };
+    let Some(connection) = listed
+        .iter()
+        .find(|connection| connection.id == *profile && connection.connected)
+    else {
+        return TxControl::Idle;
+    };
+    if !connection.tx.supported {
+        return TxControl::Unavailable(format!(
+            "{} has no transaction to hold open",
+            connection.engine
+        ));
+    }
+    if let Some(tab) = console {
+        let Some(found) = connection.consoles.iter().find(|found| found.tab == tab) else {
+            return TxControl::Idle;
+        };
+        if let Some(database) = &found.bound {
+            return TxControl::Unavailable(format!(
+                "Bound to {database}: its session auto-commits"
+            ));
+        }
+    }
+    TxControl::Ready {
+        profile: profile.clone(),
+        console,
+        tx: connection.tx,
+    }
 }
 
 /// What a node stands for. The dock's selection is one of these, and the
@@ -75,6 +190,8 @@ pub(crate) struct Node {
     /// A connection with no live session, listed for its open tabs, and
     /// those tabs: drawn dimmed.
     pub(crate) idle: bool,
+    /// Whether a transaction is open where it runs: its row is marked.
+    pub(crate) in_transaction: bool,
     pub(crate) children: Vec<Node>,
 }
 
@@ -140,6 +257,7 @@ pub(crate) fn tree(projects: &[StoredProject], listed: &[Listed], show_idle: boo
                 label,
                 color: None,
                 idle: false,
+                in_transaction: false,
                 children: members,
             })
             .collect()
@@ -149,6 +267,7 @@ pub(crate) fn tree(projects: &[StoredProject], listed: &[Listed], show_idle: boo
         label: ROOT_LABEL.to_string(),
         color: None,
         idle: false,
+        in_transaction: false,
         children,
     }
 }
@@ -160,6 +279,7 @@ fn connection_node(connection: &Listed) -> Node {
         label: connection.name.clone(),
         color: connection.color,
         idle,
+        in_transaction: connection.in_transaction,
         children: connection
             .consoles
             .iter()
@@ -171,6 +291,7 @@ fn connection_node(connection: &Listed) -> Node {
                 label: console.title.clone(),
                 color: connection.color,
                 idle,
+                in_transaction: console.in_transaction,
                 children: Vec::new(),
             })
             .collect(),
@@ -187,6 +308,7 @@ pub(crate) struct Row {
     pub(crate) idle: bool,
     /// `None` for a row with nothing under it, which draws no chevron.
     pub(crate) expanded: Option<bool>,
+    pub(crate) in_transaction: bool,
 }
 
 /// The rows to draw, top to bottom: every node whose ancestors are all open.
@@ -207,6 +329,7 @@ fn push_rows(node: &Node, depth: usize, collapsed: &HashSet<NodeId>, rows: &mut 
         color: node.color,
         idle: node.idle,
         expanded: (!node.children.is_empty()).then_some(open),
+        in_transaction: node.in_transaction,
     });
     if open {
         for child in &node.children {
@@ -261,8 +384,16 @@ mod tests {
                 .map(|(tab, title)| Console {
                     tab: *tab,
                     title: title.to_string(),
+                    bound: None,
+                    in_transaction: false,
                 })
                 .collect(),
+            tx: Tx {
+                supported: true,
+                auto_commit: true,
+                ..Tx::default()
+            },
+            in_transaction: false,
         }
     }
 
@@ -510,5 +641,130 @@ mod tests {
     fn unsaved_tabs_are_numbered_from_the_second() {
         assert_eq!(unsaved_label(0), "New Query");
         assert_eq!(unsaved_label(2), "New Query 3");
+    }
+
+    #[test]
+    fn an_open_transaction_marks_its_connection_and_consoles_and_nothing_else() {
+        let mut open = listed("a", true, &[(0, "New Query"), (1, "report.sql")]);
+        open.in_transaction = true;
+        open.consoles[0].in_transaction = true;
+        let root = tree(
+            &[project("P", &["a", "b"])],
+            &[open, listed("b", true, &[(0, "New Query")])],
+            false,
+        );
+        let marked: Vec<_> = rows(&root, &HashSet::new())
+            .into_iter()
+            .map(|row| (row.label, row.in_transaction))
+            .collect();
+        assert_eq!(
+            marked,
+            [
+                (ROOT_LABEL.to_string(), false),
+                ("P".to_string(), false),
+                ("A".to_string(), true),
+                ("New Query".to_string(), true),
+                ("report.sql".to_string(), false),
+                ("B".to_string(), false),
+                ("New Query".to_string(), false),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_tx_control_is_idle_without_a_connection_or_console_selected() {
+        let all = [listed("a", true, &[(0, "New Query")])];
+        assert_eq!(tx_control(&all, None), TxControl::Idle);
+        assert_eq!(tx_control(&all, Some(&NodeId::Root)), TxControl::Idle);
+        assert_eq!(
+            tx_control(&all, Some(&NodeId::Group(None))),
+            TxControl::Idle
+        );
+        // A selection whose connection or tab has gone.
+        assert_eq!(
+            tx_control(&all, Some(&NodeId::Connection("gone".into()))),
+            TxControl::Idle
+        );
+        assert_eq!(
+            tx_control(
+                &all,
+                Some(&NodeId::Console {
+                    profile: "a".into(),
+                    tab: 9
+                })
+            ),
+            TxControl::Idle
+        );
+        let idle = TxControl::Idle;
+        assert!(!idle.can_toggle() && !idle.can_commit() && !idle.can_roll_back());
+        assert!(idle.reason().is_some());
+    }
+
+    #[test]
+    fn the_tx_control_drives_the_connections_own_transaction() {
+        let mut a = listed("a", true, &[(4, "New Query")]);
+        let console = NodeId::Console {
+            profile: "a".into(),
+            tab: 4,
+        };
+        let control = tx_control(std::slice::from_ref(&a), Some(&console));
+        assert_eq!(
+            control,
+            TxControl::Ready {
+                profile: "a".into(),
+                console: Some(4),
+                tx: a.tx,
+            }
+        );
+        assert!(control.can_toggle(), "auto-commit can always be switched");
+        assert!(
+            !control.can_commit() && !control.can_roll_back(),
+            "nothing is open"
+        );
+
+        a.tx.open = true;
+        let control = tx_control(
+            std::slice::from_ref(&a),
+            Some(&NodeId::Connection("a".into())),
+        );
+        assert!(matches!(control, TxControl::Ready { console: None, .. }));
+        assert!(control.can_commit() && control.can_roll_back());
+        assert_eq!(control.reason(), None);
+
+        a.tx.failed = true;
+        let control = tx_control(std::slice::from_ref(&a), Some(&console));
+        assert!(
+            !control.can_commit(),
+            "a failed transaction is only rolled back"
+        );
+        assert!(control.can_roll_back());
+    }
+
+    #[test]
+    fn the_tx_control_says_why_a_bound_console_or_an_engine_without_one_has_none() {
+        let mut a = listed("a", true, &[(0, "New Query")]);
+        a.consoles[0].bound = Some("sales".into());
+        let control = tx_control(
+            std::slice::from_ref(&a),
+            Some(&NodeId::Console {
+                profile: "a".into(),
+                tab: 0,
+            }),
+        );
+        assert_eq!(
+            control.reason(),
+            Some("Bound to sales: its session auto-commits")
+        );
+        assert!(!control.can_toggle());
+
+        let mut redis = listed("r", true, &[]);
+        redis.engine = "Redis".into();
+        redis.tx.supported = false;
+        let control = tx_control(&[redis], Some(&NodeId::Connection("r".into())));
+        assert_eq!(
+            control.reason(),
+            Some("Redis has no transaction to hold open")
+        );
+        assert!(!control.can_toggle());
     }
 }

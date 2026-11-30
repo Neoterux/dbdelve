@@ -259,6 +259,16 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   are not connected but have tabs open, dimmed. Whether it is up, its
   height, its folds and the eye are kept for the session only, as the
   sidebar's fold is. Nothing in it takes the keyboard.
+  Its toolbar's Tx group (`workspace/services_tx.rs`, `services::tx_control`)
+  is Auto/Manual, Commit and Roll Back for the selected console or
+  connection: it brings that console (or connection) to the front and runs
+  Toggle Auto-commit, Commit or Roll Back as the tab bar does, so the
+  statement still goes through the buffer. Each is live only where that
+  action would act; nothing selected, a group, a bound console (its session
+  auto-commits) or an engine with no transaction leaves it dead, with a
+  tooltip saying why. A row whose session holds a transaction open
+  (`Listed::in_transaction`, `Console::in_transaction`) wears a `Tx` marker
+  on the edited wash.
 - **The titlebar's project and connection open the palette on Connections**
   (`Workspace::open_connections`, also `SwitchConnection`, no default chord);
   there is no switcher panel of its own. That scope is a tree

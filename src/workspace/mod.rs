@@ -29,6 +29,7 @@ mod projects;
 mod queries;
 mod query_move;
 mod services;
+mod services_tx;
 mod sidebar;
 mod stable_import;
 mod tabs;

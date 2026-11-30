@@ -32699,3 +32699,89 @@ fn a_click_on_a_connection_in_the_services_dock_selects_it_and_moves_no_tab(
         quit(workspace, cx);
     });
 }
+
+/// The dock's Tx control runs the tab bar's own transaction actions on the
+/// selected console: brought to the front first, its buffer takes the
+/// `BEGIN`, `COMMIT` or `ROLLBACK` and runs it, and the rows of a session
+/// holding a transaction open are marked until it ends.
+#[gpui::test]
+fn the_services_tx_control_drives_the_selected_consoles_transaction(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_a_writable_t(cx);
+        cx.simulate_keystrokes("secondary-k s");
+        settle(cx);
+        let Tab::Query(first) = workspace.read_with(cx, |workspace, _| {
+            workspace.profile().unwrap().session.active
+        }) else {
+            panic!("the saved profile opens on a query tab");
+        };
+        let console_marker: &'static str =
+            format!("services-tx-marker-services-console-e2e-{first}").leak();
+        let connection_marker = "services-tx-marker-services-connection-e2e";
+
+        // Nothing selected: the control is drawn and does nothing.
+        assert!(cx.debug_bounds("services-tx").is_some());
+        click_selector(cx, "services-tx-manual");
+        let (auto_commit, open, _) = transaction_state(&workspace, cx);
+        assert!(auto_commit && !open, "no console, no BEGIN");
+
+        // A transaction the user opened in Auto: marked, and Roll Back ends it
+        // from the buffer.
+        run_in_front(&workspace, cx, "BEGIN");
+        assert!(cx.debug_bounds(console_marker).is_some());
+        assert!(cx.debug_bounds(connection_marker).is_some());
+
+        // Another tab in front: the control acts on the selected console's.
+        cx.simulate_keystrokes("secondary-t");
+        settle(cx);
+        workspace.update(cx, |workspace, cx| {
+            workspace.services.selected = Some(crate::services::NodeId::Console {
+                profile: "e2e".into(),
+                tab: first,
+            });
+            cx.notify();
+        });
+        settle(cx);
+        click_selector(cx, "services-tx-rollback");
+        workspace.read_with(cx, |workspace, _| {
+            assert_eq!(
+                workspace.profile().unwrap().session.active,
+                Tab::Query(first),
+                "the selected console came to the front"
+            );
+        });
+        assert_eq!(last_statement(&buffer(&workspace, cx)), "ROLLBACK");
+        assert!(!in_transaction(&workspace, cx));
+        assert!(cx.debug_bounds(console_marker).is_none());
+        assert!(cx.debug_bounds(connection_marker).is_none());
+
+        // Manual opens its transaction from the buffer at once.
+        click_selector(cx, "services-tx-manual");
+        assert_eq!(last_statement(&buffer(&workspace, cx)), "BEGIN");
+        let (auto_commit, open, _) = transaction_state(&workspace, cx);
+        assert!(!auto_commit && open);
+        assert!(cx.debug_bounds(console_marker).is_some());
+
+        // Commit in Manual ends it and opens the next behind it.
+        click_selector(cx, "services-tx-commit");
+        let text = buffer(&workspace, cx);
+        assert!(text.contains("COMMIT;"), "{text}");
+        assert_eq!(last_statement(&text), "BEGIN");
+        assert!(in_transaction(&workspace, cx));
+        assert!(cx.debug_bounds(console_marker).is_some());
+
+        // A group selected: the control goes dead again.
+        workspace.update(cx, |workspace, cx| {
+            workspace.services.selected = Some(crate::services::NodeId::Root);
+            cx.notify();
+        });
+        settle(cx);
+        let before = buffer(&workspace, cx);
+        click_selector(cx, "services-tx-rollback");
+        assert_eq!(buffer(&workspace, cx), before);
+        assert!(in_transaction(&workspace, cx));
+
+        run_in_front(&workspace, cx, "ROLLBACK");
+        quit(workspace, cx);
+    });
+}
