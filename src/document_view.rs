@@ -1892,12 +1892,7 @@ fn render_doc_field(
                             .child(format!("{key}:")),
                     )
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .whitespace_nowrap()
+                        value_cell()
                             .text_color(t.syntax_string)
                             .child(SelectableText::new(
                                 value_text_id(row, path),
@@ -2008,15 +2003,7 @@ fn render_doc_field(
                         .text_color(key_color)
                         .child(format!("{key}:")),
                 )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .whitespace_nowrap()
-                        .child(value_el),
-                )
+                .child(value_cell().child(value_el))
                 .children(type_pill)
                 .child(copy_button)
                 .into_any_element()
@@ -2040,6 +2027,16 @@ fn copy_selected_text(
         return;
     }
     cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+}
+
+/// The cell a field's value sits in: one line, cut short with an ellipsis.
+///
+/// The text truncates itself, so the cell does not clip. A clipping cell
+/// would be the viewport the value's text selection auto-scrolls against,
+/// and a one-line viewport is all edge zone: every drag along the value
+/// would scroll the cards under it.
+fn value_cell() -> Div {
+    div().flex_1().min_w_0().text_ellipsis().whitespace_nowrap()
 }
 
 /// The selectable run of a field's value, unique within the page.
@@ -2156,6 +2153,60 @@ mod tests {
             view.into_any_element()
         });
         assert_eq!(state.max_offset_for_scrollbar().y, px(4800.));
+    }
+
+    /// Dragging along a value to select part of it must not scroll the
+    /// cards: the selection's auto-scroll runs off the nearest clipping box
+    /// around the text, and a one-line cell that clips has its top and
+    /// bottom edge zones covering the whole line.
+    #[gpui::test]
+    fn dragging_across_a_value_selects_without_scrolling_the_cards(cx: &mut gpui::TestAppContext) {
+        use gpui::{AppContext as _, Modifiers, MouseButton, Render, Window, point, size};
+
+        struct Cards(ListState);
+        impl Render for Cards {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                list(self.0.clone(), |ix, _, _| {
+                    div()
+                        .h(px(40.))
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .child(value_cell().child(SelectableText::new(
+                            ElementId::Name(format!("value-{ix}").into()),
+                            "a long value someone wants only part of, cut short here",
+                        )))
+                        .into_any_element()
+                })
+                .size_full()
+            }
+        }
+
+        cx.update(gpui_component::init);
+        let state = ListState::new(0, ListAlignment::Top, px(0.));
+        state.reset_with_uniform_height(100, px(40.));
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let cards = cx.new(|_| Cards(state.clone()));
+            gpui_component::Root::new(cards, window, cx)
+        });
+        cx.simulate_resize(size(px(400.), px(300.)));
+        cx.run_until_parked();
+
+        // Along the third card's value, rightwards, staying on its line.
+        let none = Modifiers::default();
+        let y = px(100.);
+        cx.simulate_mouse_down(point(px(10.), y), MouseButton::Left, none);
+        for x in [40., 120., 200., 280., 360.] {
+            cx.simulate_mouse_move(point(px(x), y), MouseButton::Left, none);
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(100));
+            cx.run_until_parked();
+        }
+        cx.simulate_mouse_up(point(px(360.), y), MouseButton::Left, none);
+        cx.run_until_parked();
+
+        let top = state.logical_scroll_top();
+        assert_eq!((top.item_ix, top.offset_in_item), (0, px(0.)));
     }
 
     fn make_row(cells: Vec<Option<&str>>) -> Row {
