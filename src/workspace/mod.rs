@@ -4,6 +4,7 @@
 //! grouped by concern in the sibling modules, which are parts of this same
 //! inherent impl rather than types of their own.
 
+pub(crate) mod auto_refresh;
 mod commands;
 mod diagrams;
 #[cfg(test)]
@@ -2912,6 +2913,8 @@ impl Render for Workspace {
                     .on_action(cx.listener(Self::previous_result))
                     .on_action(cx.listener(Self::toggle_messages))
                     .on_action(cx.listener(Self::copy_plan_action))
+                    .on_action(cx.listener(Self::set_auto_refresh))
+                    .on_action(cx.listener(Self::toggle_auto_refresh_pause))
                     .on_action(cx.listener(Self::set_row_limit))
                     .on_action(cx.listener(Self::set_query_limit))
                     .on_action(cx.listener(Self::pick_edit_mode))

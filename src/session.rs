@@ -1263,12 +1263,24 @@ pub(crate) enum ProfileState {
     Failed(String),
 }
 
+/// A tab re-running itself every `every` until set back to Off.
+pub(crate) struct AutoRefresh {
+    pub(crate) every: std::time::Duration,
+    /// Kept rather than dropped, so Resume picks the same interval back up.
+    pub(crate) paused: bool,
+    /// The timer; dropping the entry stops it.
+    pub(crate) _timer: gpui::Task<()>,
+}
+
 /// The per-profile view state.
 ///
 /// Separate from `Profile` only because GPUI entities need a `&mut Window` to
 /// create, and the connection resolves on a task that has none — so this is
 /// built before the spawn and moved in once the connection opens.
 pub(crate) struct Session {
+    /// The tabs set to re-run themselves on a timer, Off for every other.
+    /// Session-only: a refresh left running is not something to come back to.
+    pub(crate) auto_refresh: HashMap<Tab, AutoRefresh>,
     /// The open query buffers, in strip order. Empty when the last one has been
     /// closed; `active` may then name a tab that no longer exists, which every
     /// lookup by id already answers with `None`.
@@ -1913,6 +1925,7 @@ impl Session {
             .collect();
 
         Self {
+            auto_refresh: HashMap::new(),
             queries,
             objects: Vec::new(),
             active: Tab::Query(active),
@@ -3116,7 +3129,7 @@ pub(crate) struct Behaviour {
 /// Which surface the main pane is showing, and what a run targets. Both kinds
 /// of tab are addressed by id rather than by index, so closing one cannot land
 /// an in-flight result in its neighbour's grid.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Tab {
     Query(u64),
     Object(u64),

@@ -30,7 +30,9 @@ const PIN_FILLED_DATA: IconData = IconData {
     ..*icondata_lu::LuPin
 };
 
-const ICONS: [(&str, &IconData); 92] = [
+const ICONS: [(&str, &IconData); 94] = [
+    ("icons/pause.svg", icondata_lu::LuPause),
+    ("icons/timer.svg", icondata_lu::LuTimer),
     ("icons/git-fork.svg", icondata_lu::LuGitFork),
     ("icons/chevron-down.svg", icondata_lu::LuChevronDown),
     ("icons/chevron-right.svg", icondata_lu::LuChevronRight),
@@ -251,6 +253,9 @@ pub mod icon {
     pub const SCRATCH_QUERY: &str = "icons/square-pen.svg";
     pub const HISTORY: &str = "icons/history.svg";
     pub const REFRESH: &str = "icons/refresh-cw.svg";
+    /// Auto-refresh: a tab re-running itself on a timer.
+    pub const TIMER: &str = "icons/timer.svg";
+    pub const PAUSE: &str = "icons/pause.svg";
     /// Import Rows: a file column flows into the table column beside it.
     pub const MAPS_TO: &str = "icons/arrow-right.svg";
     pub const FONT: &str = "icons/type.svg";

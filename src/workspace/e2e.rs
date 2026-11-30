@@ -32473,3 +32473,151 @@ fn select_database_keeps_a_catalog_listing_every_database_and_reads_the_one_move
         quit(workspace, cx);
     });
 }
+
+fn set_auto_refresh(
+    workspace: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+    seconds: Option<u64>,
+) {
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.set_auto_refresh(&crate::actions::SetAutoRefresh { seconds }, window, cx);
+    });
+}
+
+fn auto_refresh_state(
+    workspace: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+) -> Option<(std::time::Duration, bool)> {
+    workspace.read_with(cx, |workspace, _| {
+        Workspace::auto_refresh_state(&workspace.profile().expect("a profile").session)
+    })
+}
+
+/// One tick of the tab in front's timer, as the timer would run it.
+fn auto_refresh_tick(
+    workspace: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+) -> super::auto_refresh::Tick {
+    let tick = workspace.update(cx, |workspace, cx| {
+        let profile = workspace.profile().expect("a profile");
+        let (id, tab) = (profile.id.clone(), profile.session.active);
+        workspace.auto_refresh_tick(&id, tab, cx)
+    });
+    settle(cx);
+    tick
+}
+
+fn rows_in_front(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> usize {
+    workspace.read_with(cx, |workspace, cx| {
+        workspace
+            .profile()
+            .and_then(|profile| profile.session.active_results())
+            .expect("the tab in front has a grid")
+            .read(cx)
+            .delegate()
+            .result()
+            .rows
+            .len()
+    })
+}
+
+/// A row added on a connection of its own, behind the window's back.
+fn add_bird_on_disk(id: i64) {
+    let path = store::dbdelve_directory()
+        .expect("the test home has a data directory")
+        .join("e2e.db");
+    rusqlite::Connection::open(path)
+        .and_then(|connection| connection.execute("insert into birds values (?1, 'robin')", [id]))
+        .expect("the row inserts");
+}
+
+#[gpui::test]
+fn auto_refresh_is_off_until_an_interval_is_picked(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        open_own_table(&workspace, cx, "birds");
+        assert_eq!(auto_refresh_state(&workspace, cx), None);
+
+        set_auto_refresh(&workspace, cx, Some(10));
+        let ten = std::time::Duration::from_secs(10);
+        assert_eq!(auto_refresh_state(&workspace, cx), Some((ten, false)));
+        cx.dispatch_action(crate::actions::ToggleAutoRefreshPause);
+        assert_eq!(auto_refresh_state(&workspace, cx), Some((ten, true)));
+        cx.dispatch_action(crate::actions::ToggleAutoRefreshPause);
+        assert_eq!(auto_refresh_state(&workspace, cx), Some((ten, false)));
+
+        set_auto_refresh(&workspace, cx, None);
+        assert_eq!(auto_refresh_state(&workspace, cx), None);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_tables_auto_refresh_fetches_its_rows_again_but_not_while_paused(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        use super::auto_refresh::Tick;
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        open_own_table(&workspace, cx, "birds");
+        set_auto_refresh(&workspace, cx, Some(5));
+        assert_eq!(rows_in_front(&workspace, cx), 2);
+
+        add_bird_on_disk(3);
+        cx.dispatch_action(crate::actions::ToggleAutoRefreshPause);
+        assert_eq!(auto_refresh_tick(&workspace, cx), Tick::Skipped);
+        assert_eq!(
+            rows_in_front(&workspace, cx),
+            2,
+            "a paused refresh fetches nothing"
+        );
+
+        cx.dispatch_action(crate::actions::ToggleAutoRefreshPause);
+        assert_eq!(auto_refresh_tick(&workspace, cx), Tick::Refreshed);
+        assert_eq!(rows_in_front(&workspace, cx), 3);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_query_tabs_auto_refresh_runs_its_read_again(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        use super::auto_refresh::Tick;
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        run_in_front(&workspace, cx, "select * from birds");
+        set_auto_refresh(&workspace, cx, Some(5));
+        assert_eq!(rows_in_front(&workspace, cx), 2);
+
+        add_bird_on_disk(3);
+        assert_eq!(auto_refresh_tick(&workspace, cx), Tick::Refreshed);
+        assert_eq!(rows_in_front(&workspace, cx), 3);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_query_tabs_auto_refresh_pauses_rather_than_write_again(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        use super::auto_refresh::Tick;
+        let (workspace, cx) = launch_connections(
+            cx,
+            BIRDS,
+            "",
+            &sqlite_profile("e2e", "E2E", "mode = \"read-write\""),
+        );
+        run_in_front(
+            &workspace,
+            cx,
+            "insert into birds values (3, 'robin') returning *",
+        );
+        set_auto_refresh(&workspace, cx, Some(5));
+
+        assert_eq!(auto_refresh_tick(&workspace, cx), Tick::Skipped);
+        let five = std::time::Duration::from_secs(5);
+        assert_eq!(auto_refresh_state(&workspace, cx), Some((five, true)));
+        assert_eq!(
+            on_disk("select count(*) from birds").as_deref(),
+            Some("3"),
+            "the insert ran once, from the editor, and never from the timer"
+        );
+        quit(workspace, cx);
+    });
+}

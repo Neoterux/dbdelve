@@ -96,6 +96,18 @@ pub(crate) struct SetRowLimit {
     pub(crate) rows: Option<usize>,
 }
 
+/// Re-run the tab in front every `seconds`, or stop (`None`).
+#[derive(Clone, PartialEq, Eq, Deserialize, Action)]
+#[action(namespace = dbdelve, no_json)]
+pub(crate) struct SetAutoRefresh {
+    pub(crate) seconds: Option<u64>,
+}
+
+/// Pause the tab in front's auto-refresh, or resume it.
+#[derive(Clone, PartialEq, Eq, Deserialize, Action)]
+#[action(namespace = dbdelve, no_json)]
+pub(crate) struct ToggleAutoRefreshPause;
+
 /// Whose row limit a control sets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 pub(crate) enum LimitTarget {

@@ -40,9 +40,10 @@ use crate::{
         AcceptCompletion, AddFilter, CancelQuery, CommitTransaction, CopyCell, CopySelection,
         CustomRowLimit, ExplainQuery, FormatQuery, ImportRows, ImportRowsFromClipboard,
         LimitTarget, NewQuery, NewRow, NextPage, PreviousPage, RemoveFilter, RollbackTransaction,
-        RunQuery, SaveQuery, SetDefaultRowLimit, SetEditMode, SetFilterColumn, SetFilterOperator,
-        SetFilterRaw, SetQueryLimit, SetRowLimit, ToggleAutoCommit, ToggleComment,
-        ToggleFilterJoin, ToggleNextJoin, ToggleResults, ToggleRowPanel,
+        RunQuery, SaveQuery, SetAutoRefresh, SetDefaultRowLimit, SetEditMode, SetFilterColumn,
+        SetFilterOperator, SetFilterRaw, SetQueryLimit, SetRowLimit, ToggleAutoCommit,
+        ToggleAutoRefreshPause, ToggleComment, ToggleFilterJoin, ToggleNextJoin, ToggleResults,
+        ToggleRowPanel,
     },
     db,
     db::{Engine, ExplainMode, RoutineKind, Target},
@@ -2771,6 +2772,88 @@ pub(crate) fn row_limit_menu(
         .into_any_element()
 }
 
+/// Auto-refresh for the tab in front: Off, the intervals on offer, and while
+/// one is set, Pause / Resume beside it. Off until someone picks an interval.
+pub(crate) fn auto_refresh_menu(
+    id: &'static str,
+    state: Option<(std::time::Duration, bool)>,
+    t: Theme,
+) -> AnyElement {
+    use crate::workspace::auto_refresh::{AUTO_REFRESH_SECONDS, interval_label};
+    let current = state.map(|(every, _)| every.as_secs());
+    let running = state.is_some_and(|(_, paused)| !paused);
+    // Off, it is only its icon: the status bar is shared with the pending
+    // edits' buttons, which a narrow window must still draw whole.
+    let menu = match state {
+        None => icon_button(id, icon::TIMER, Tone::Quiet, Control::Compact, t),
+        Some((every, paused)) => icon_label_button(
+            id,
+            icon::TIMER,
+            match paused {
+                true => format!("Paused · {}", interval_label(every)),
+                false => format!("Every {}", interval_label(every)),
+            },
+            if running { Tone::Primary } else { Tone::Quiet },
+            Control::Compact,
+            t,
+        )
+        .child(
+            icon(icon::CHEVRON_DOWN)
+                .size(px(layout::chrome(layout::ICON_SIZE)))
+                .text_color(t.text_faint),
+        ),
+    };
+    let menu = menu
+        .tooltip("Auto-refresh: re-run these rows on a timer")
+        .dropdown_menu(move |menu, _, _| {
+            let menu = menu
+                .menu_with_check(
+                    "Off",
+                    current.is_none(),
+                    Box::new(SetAutoRefresh { seconds: None }),
+                )
+                .separator();
+            AUTO_REFRESH_SECONDS
+                .into_iter()
+                .fold(menu, |menu, seconds| {
+                    menu.menu_with_check(
+                        format!(
+                            "Every {}",
+                            interval_label(std::time::Duration::from_secs(seconds))
+                        ),
+                        current == Some(seconds),
+                        Box::new(SetAutoRefresh {
+                            seconds: Some(seconds),
+                        }),
+                    )
+                })
+        });
+    let pause = state.map(|(_, paused)| {
+        let (path, tip) = match paused {
+            true => (icon::RUN, "Resume auto-refresh"),
+            false => (icon::PAUSE, "Pause auto-refresh"),
+        };
+        icon_button(
+            gpui::ElementId::from((id, 1usize)),
+            path,
+            Tone::Quiet,
+            Control::Compact,
+            t,
+        )
+        .tooltip(tip)
+        .on_click(|_, window, cx| {
+            window.dispatch_action(Box::new(ToggleAutoRefreshPause), cx);
+        })
+    });
+    div()
+        .flex()
+        .items_center()
+        .gap(px(layout::SPACE_XS))
+        .child(menu)
+        .children(pause)
+        .into_any_element()
+}
+
 fn render_structure(
     state: &StructureState,
     grid: &Entity<TableState<StructureGrid>>,
@@ -3009,7 +3092,18 @@ pub(crate) fn render_paging(
         let editing = custom_limit
             .filter(|(editing, _)| *editing == target)
             .map(|(_, input)| input);
-        row_limit_menu(target, limit, editing, t)
+        div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(px(layout::SPACE_XS))
+            .child(row_limit_menu(target, limit, editing, t))
+            .child(auto_refresh_menu(
+                "relation-auto-refresh",
+                Workspace::auto_refresh_state(session),
+                t,
+            ))
+            .into_any_element()
     });
     // The pager appears only once there is somewhere to go: a first page
     // shorter than its limit is the whole relation, and arrows over it are
@@ -3960,6 +4054,13 @@ fn render_query_toolbar(
                 .filter(|(editing, _)| *editing == target)
                 .map(|(_, input)| input);
             row_limit_menu(target, tab.row_limit, editing, t)
+        }))
+        .children(session.active_query_tab().map(|_| {
+            auto_refresh_menu(
+                "query-auto-refresh",
+                Workspace::auto_refresh_state(session),
+                t,
+            )
         }))
         // Beside Run, because it asks about the same statement Run would run.
         // A menu rather than a button: the two modes differ by whether the
