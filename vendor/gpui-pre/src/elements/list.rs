@@ -1540,14 +1540,18 @@ impl Element for List {
 
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
 
-        // If the width of the list has changed, invalidate all cached item heights
+        // If the width of the list has changed, invalidate all cached item heights.
+        // Each item keeps its last height (or its uniform hint) as a hint until it
+        // is measured again: dropping it would count every unseen item as zero
+        // tall, so the scrollbar would only cover the items already scrolled past,
+        // and a hint set before the first layout would never take effect.
         if state
             .last_layout_bounds
             .is_none_or(|last_bounds| last_bounds.size.width != bounds.size.width)
         {
             let new_items = SumTree::from_iter(
                 state.items.iter().map(|item| ListItem::Unmeasured {
-                    size_hint: None,
+                    size_hint: item.size_hint(),
                     focus_handle: item.focus_handle(),
                 }),
                 (),
