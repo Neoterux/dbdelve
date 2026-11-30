@@ -25,6 +25,9 @@ mod redis_cmd;
 mod result_grid;
 mod scroller;
 mod session;
+// The dock that draws it lands in the next change.
+#[cfg_attr(not(test), allow(dead_code))]
+mod services;
 mod settings_panel;
 mod sidebar;
 mod sql;

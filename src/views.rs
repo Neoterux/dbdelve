@@ -3541,10 +3541,7 @@ fn render_tab_strip(
                 let group = format!("unsaved-query-tab-{pid}-{id}");
                 let open_workspace = workspace.clone();
                 let close_workspace = workspace.clone();
-                let label = match position {
-                    0 => "New Query".to_string(),
-                    _ => format!("New Query {}", position + 1),
-                };
+                let label = crate::services::unsaved_label(position);
                 chip(active_is(this), tint)
                     .id(SharedString::from(format!("unsaved-query-tab-{pid}-{id}")))
                     .debug_selector({
